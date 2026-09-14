@@ -7,6 +7,7 @@ export type SessionEvent =
   | 'USER_FINISHED_SPEAKING'
   | 'RESPONSE_READY'
   | 'SPEAKING_FINISHED'
+  | 'TEXT_SUBMITTED'
   | 'STOP';
 
 // Return the state Jarvis should enter after receiving an event.
@@ -19,6 +20,11 @@ export function transition(
     return 'Listening';
   }
 
+  // A typed message skips voice listening and begins backend processing.
+  if (state == "Idle" && event === "TEXT_SUBMITTED") { 
+    return 'Processing';
+  }
+  
   // Begin processing only after the user has finished speaking.
   if (state === 'Listening' && event === 'USER_FINISHED_SPEAKING') {
     return 'Processing';
