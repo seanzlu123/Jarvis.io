@@ -15,16 +15,15 @@ export function transition(
   state: SessionState,
   event: SessionEvent,
 ): SessionState {
-
   if (state === 'Idle' && event === 'START_LISTENING') {
     return 'Listening';
   }
 
   // A typed message skips voice listening and begins backend processing.
-  if (state == "Idle" && event === "TEXT_SUBMITTED") { 
+  if (state === 'Idle' && event === 'TEXT_SUBMITTED') {
     return 'Processing';
   }
-  
+
   // Begin processing only after the user has finished speaking.
   if (state === 'Listening' && event === 'USER_FINISHED_SPEAKING') {
     return 'Processing';

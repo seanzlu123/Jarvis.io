@@ -18,7 +18,7 @@ describe('transition', () => {
   });
 
   it('moves from Idle to Processing when text is submitted', () => {
-  expect(transition('Idle', 'TEXT_SUBMITTED')).toBe('Processing');
+    expect(transition('Idle', 'TEXT_SUBMITTED')).toBe('Processing');
   });
 
   it('moves from Processing to Speaking when a response is ready', () => {

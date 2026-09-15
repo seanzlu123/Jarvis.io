@@ -1,12 +1,24 @@
 import { useState } from 'react';
-import { Button, StyleSheet, Text, View, TextInput} from 'react-native';
+import { Button, StyleSheet, Text, TextInput, View } from 'react-native';
+
 import { transition, type SessionState } from './src/sessionMachine';
+
+function hasChatResponse(data: unknown): data is { response: string } {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    'response' in data &&
+    typeof data.response === 'string'
+  );
+}
 
 export default function App() {
   // Store Jarvis's current session state and provide a function to update it.
   const [sessionState, setSessionState] = useState<SessionState>('Idle');
   const [message, setMessage] = useState('');
   const [jarvisResponse, setJarvisResponse] = useState('');
+  const [requestError, setRequestError] = useState('');
+  const [isRequestPending, setIsRequestPending] = useState(false);
 
   // Move from Idle to Listening when the user starts a simulated request.
   function handleStartListening() {
@@ -41,30 +53,52 @@ export default function App() {
     setSessionState((currentState) => transition(currentState, 'STOP'));
   }
 
-  // Send the typed message to our FastAPI backend
+  // Send the typed message to our FastAPI backend.
   async function handleSendMessage() {
+    setRequestError('');
+    setIsRequestPending(true);
+    setSessionState((currentState) =>
+      transition(currentState, 'TEXT_SUBMITTED'),
+    );
 
-    setSessionState((currentState) => transition(currentState, 'TEXT_SUBMITTED'));
-    const response = await fetch('http://127.0.0.1:8000/chat', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({message}),
-    });
-    
-    const data = await response.json();
-    setJarvisResponse(data.response);
+    try {
+      const response = await fetch('http://127.0.0.1:8000/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ message }),
+      });
 
-    //Backend reply is ready, Jarvis can begin speaking.
-    setSessionState((currentState) => transition(currentState, 'RESPONSE_READY'));
+      if (!response.ok) {
+        throw new Error('The backend rejected the request.');
+      }
 
-    // Text replies do not have real audio yet, so finish the speaking phase shortly after.
-    setTimeout(() => {
+      const data: unknown = await response.json();
+
+      if (!hasChatResponse(data)) {
+        throw new Error('The backend returned an invalid response.');
+      }
+
+      setJarvisResponse(data.response);
       setSessionState((currentState) =>
-        transition(currentState, 'SPEAKING_FINISHED'),
+        transition(currentState, 'RESPONSE_READY'),
       );
-    }, 1500);
+
+      // Text replies do not have real audio yet, so finish speaking shortly after.
+      setTimeout(() => {
+        setSessionState((currentState) =>
+          transition(currentState, 'SPEAKING_FINISHED'),
+        );
+      }, 1500);
+    } catch {
+      setRequestError('Jarvis could not reach the backend. Please try again.');
+      setSessionState((currentState) =>
+        transition(currentState, 'STOP'),
+      );
+    } finally {
+      setIsRequestPending(false);
+    }
   }
 
   return (
@@ -75,13 +109,17 @@ export default function App() {
         value={message}
         onChangeText={setMessage}
         placeholder="Type your message here"
-        style={{ height: 40, borderColor: 'gray', borderWidth: 1, marginBottom: 10, width: '80%', paddingHorizontal: 10 }}
+        editable={!isRequestPending}
+        style={styles.messageInput}
       />
       <Text>Jarvis: {jarvisResponse}</Text>
+      {requestError ? <Text style={styles.errorText}>{requestError}</Text> : null}
       <Button
         title="Send message"
         onPress={handleSendMessage}
-        disabled={message.trim() === '' || sessionState !== 'Idle'}
+        disabled={
+          message.trim() === '' || sessionState !== 'Idle' || isRequestPending
+        }
       />
       <View style={{ height: 20 }} />
       <Button
@@ -118,5 +156,16 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  messageInput: {
+    height: 40,
+    width: '80%',
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: 'gray',
+    paddingHorizontal: 10,
+  },
+  errorText: {
+    color: 'crimson',
   },
 });
