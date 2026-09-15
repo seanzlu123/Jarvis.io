@@ -1,8 +1,28 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+from google import genai
+
+#Load environment variables from .env file
+load_dotenv()
+
+#Create one reusable client for Gemini API requests.
+gemini_client = genai.Client()
+
+
 
 # Create the Jarvis backend application object.
 app = FastAPI()
+
+# Allow the local Expo web app to call this development backend.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # Return a simple JSON response so we can verify the backend is running.
 @app.get("/health")
@@ -16,4 +36,27 @@ class ChatRequest(BaseModel):
 
 @app.post("/chat")
 def chat(request: ChatRequest):
-    return {"response": f"Jarvis received: {request.message}"}
+    try:
+        #Send the user's message to Gemini and wait for response.
+        interaction = gemini_client.interactions.create(
+            model = "gemini-3.8-flash",
+            input=request.message,
+        )
+
+        #Reject an unexpected successful response that contains no readable text.
+        if not interaction.output_text:
+            raise HTTPException(
+                status_code=502,
+                detail="Gemini returned an empty response."
+            )
+
+        #keep our existing frontend response contract unchanged.
+        return {"response": interaction.output_text}
+    except HTTPException:
+        raise
+    except Exception:
+        #Do not expose Gemini errors, API keys, or internal details to the frontend.
+        raise HTTPException(
+            status_code=502,
+            detail="Jarvis could not get a response.",
+        ) from None
