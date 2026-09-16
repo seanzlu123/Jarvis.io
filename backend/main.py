@@ -1,8 +1,10 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from google import genai
+
+from tts import TTSConfigurationError, TTSSynthesisError, synthesize_speech
 
 #Load environment variables from .env file
 load_dotenv()
@@ -34,6 +36,10 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
 
 
+class TTSRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+
+
 @app.post("/chat")
 def chat(request: ChatRequest):
     try:
@@ -59,4 +65,22 @@ def chat(request: ChatRequest):
         raise HTTPException(
             status_code=502,
             detail="Jarvis could not get a response.",
+        ) from None
+
+
+@app.post("/tts")
+def tts(request: TTSRequest):
+    """Synthesize a completed Jarvis reply and return playable MP3 bytes."""
+    try:
+        audio = synthesize_speech(request.text)
+        return Response(content=audio, media_type="audio/mpeg")
+    except TTSConfigurationError:
+        raise HTTPException(
+            status_code=503,
+            detail="Jarvis speech is not configured on this server.",
+        ) from None
+    except TTSSynthesisError:
+        raise HTTPException(
+            status_code=502,
+            detail="Jarvis could not generate speech.",
         ) from None

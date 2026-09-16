@@ -5,7 +5,7 @@ export type SessionState = 'Idle' | 'Listening' | 'Processing' | 'Speaking';
 export type SessionEvent =
   | 'START_LISTENING'
   | 'USER_FINISHED_SPEAKING'
-  | 'RESPONSE_READY'
+  | 'PLAYBACK_STARTED'
   | 'SPEAKING_FINISHED'
   | 'TEXT_SUBMITTED'
   | 'STOP';
@@ -29,7 +29,7 @@ export function transition(
     return 'Processing';
   }
 
-  if (state === 'Processing' && event === 'RESPONSE_READY') {
+  if (state === 'Processing' && event === 'PLAYBACK_STARTED') {
     return 'Speaking';
   }
 

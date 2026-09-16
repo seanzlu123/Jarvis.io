@@ -13,8 +13,10 @@ os.environ["GEMINI_API_KEY"] = "fake-key"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastapi.testclient import TestClient
+import httpx
 
 import main
+import tts
 
 
 # TestClient lets us call FastAPI routes in Python without starting Uvicorn.
@@ -102,3 +104,70 @@ def test_chat_allows_cors_preflight_from_the_web_app():
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "*"
     assert "POST" in response.headers["access-control-allow-methods"]
+
+
+def test_tts_returns_mocked_mp3(monkeypatch):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-elevenlabs-key")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "fake-voice-id")
+
+    fake_response = Mock(content=b"ID3pretend-mp3")
+    fake_response.raise_for_status = Mock()
+    mock_post = Mock(return_value=fake_response)
+    monkeypatch.setattr(tts.httpx, "post", mock_post)
+
+    response = client.post("/tts", json={"text": "Hello from Jarvis."})
+
+    assert response.status_code == 200
+    assert response.content == b"ID3pretend-mp3"
+    assert response.headers["content-type"] == "audio/mpeg"
+    mock_post.assert_called_once_with(
+        "https://api.elevenlabs.io/v1/text-to-speech/fake-voice-id",
+        params={"output_format": "mp3_44100_128"},
+        headers={
+            "xi-api-key": "fake-elevenlabs-key",
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        },
+        json={"text": "Hello from Jarvis.", "model_id": "eleven_multilingual_v2"},
+        timeout=30.0,
+    )
+
+
+def test_tts_reports_missing_configuration(monkeypatch):
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("ELEVENLABS_VOICE_ID", raising=False)
+
+    response = client.post("/tts", json={"text": "Hello from Jarvis."})
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Jarvis speech is not configured on this server.",
+    }
+
+
+def test_tts_hides_provider_errors(monkeypatch):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-elevenlabs-key")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "fake-voice-id")
+    monkeypatch.setattr(
+        tts.httpx,
+        "post",
+        Mock(side_effect=httpx.ConnectError("provider details")),
+    )
+
+    response = client.post("/tts", json={"text": "Hello from Jarvis."})
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Jarvis could not generate speech."}
+
+
+def test_tts_rejects_invalid_audio(monkeypatch):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-elevenlabs-key")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "fake-voice-id")
+    fake_response = Mock(content=b"not-an-mp3")
+    fake_response.raise_for_status = Mock()
+    monkeypatch.setattr(tts.httpx, "post", Mock(return_value=fake_response))
+
+    response = client.post("/tts", json={"text": "Hello from Jarvis."})
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Jarvis could not generate speech."}

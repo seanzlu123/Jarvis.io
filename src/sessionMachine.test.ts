@@ -21,8 +21,8 @@ describe('transition', () => {
     expect(transition('Idle', 'TEXT_SUBMITTED')).toBe('Processing');
   });
 
-  it('moves from Processing to Speaking when a response is ready', () => {
-    expect(transition('Processing', 'RESPONSE_READY')).toBe('Speaking');
+  it('moves from Processing to Speaking when audio playback starts', () => {
+    expect(transition('Processing', 'PLAYBACK_STARTED')).toBe('Speaking');
   });
 
   it('moves from Speaking to Idle when speaking finishes', () => {
@@ -37,6 +37,6 @@ describe('transition', () => {
   );
 
   it('keeps the current state when an event is invalid', () => {
-    expect(transition('Idle', 'RESPONSE_READY')).toBe('Idle');
+    expect(transition('Idle', 'PLAYBACK_STARTED')).toBe('Idle');
   });
 });

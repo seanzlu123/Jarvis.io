@@ -1,7 +1,15 @@
-import { useState } from 'react';
-import { Button, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { Button, Platform, StyleSheet, Text, TextInput, View } from 'react-native';
+import {
+  createAudioPlayer,
+  setAudioModeAsync,
+  type AudioPlayer,
+} from 'expo-audio';
+import { File, Paths } from 'expo-file-system';
 
 import { transition, type SessionState } from './src/sessionMachine';
+
+const BACKEND_URL = 'http://127.0.0.1:8000';
 
 function hasChatResponse(data: unknown): data is { response: string } {
   return (
@@ -12,92 +20,193 @@ function hasChatResponse(data: unknown): data is { response: string } {
   );
 }
 
+async function saveAudioForPlayback(
+  audioResponse: Response,
+  requestId: number,
+): Promise<{ uri: string; cleanup: () => void }> {
+  const audioBlob = await audioResponse.blob();
+
+  if (audioBlob.size === 0) {
+    throw new Error('The backend returned empty speech audio.');
+  }
+
+  if (Platform.OS === 'web') {
+    const uri = URL.createObjectURL(audioBlob);
+    return { uri, cleanup: () => URL.revokeObjectURL(uri) };
+  }
+
+  const audioFile = new File(Paths.cache, `jarvis-${requestId}.mp3`);
+  audioFile.write(new Uint8Array(await audioBlob.arrayBuffer()));
+
+  return {
+    uri: audioFile.uri,
+    cleanup: () => {
+      try {
+        audioFile.delete();
+      } catch {
+        // Cache cleanup is best effort; the OS may clear it later.
+      }
+    },
+  };
+}
+
 export default function App() {
-  // Store Jarvis's current session state and provide a function to update it.
   const [sessionState, setSessionState] = useState<SessionState>('Idle');
   const [message, setMessage] = useState('');
   const [jarvisResponse, setJarvisResponse] = useState('');
   const [requestError, setRequestError] = useState('');
   const [isRequestPending, setIsRequestPending] = useState(false);
+  const activeRequestId = useRef(0);
+  const activeRequestController = useRef<AbortController | null>(null);
+  const activePlayer = useRef<AudioPlayer | null>(null);
+  const activeAudioCleanup = useRef<(() => void) | null>(null);
 
-  // Move from Idle to Listening when the user starts a simulated request.
-  function handleStartListening() {
-    setSessionState((currentState) =>
-      transition(currentState, 'START_LISTENING'),
-    );
+  function disposeActivePlayback() {
+    const player = activePlayer.current;
+    activePlayer.current = null;
+    player?.removeAllListeners('playbackStatusUpdate');
+    player?.pause();
+    player?.remove();
+    activeAudioCleanup.current?.();
+    activeAudioCleanup.current = null;
   }
 
-  // Move from Listening to Processing when the user finishes speaking.
-  function handleFinishSpeaking() {
-    setSessionState((currentState) =>
-      transition(currentState, 'USER_FINISHED_SPEAKING'),
-    );
-  }
+  function finishPlayback(requestId: number) {
+    if (activeRequestId.current !== requestId) {
+      return;
+    }
 
-  // Move from Processing to Speaking when a simulated response is ready.
-  function handleResponseReady() {
-    setSessionState((currentState) =>
-      transition(currentState, 'RESPONSE_READY'),
-    );
-  }
-
-  // Move from Speaking to Idle after the simulated response completes.
-  function handleFinishResponse() {
+    disposeActivePlayback();
     setSessionState((currentState) =>
       transition(currentState, 'SPEAKING_FINISHED'),
     );
   }
 
-  // Cancel any active session and return to Idle.
+  useEffect(() => {
+    // TTS should be audible even when an iOS device is in silent mode.
+    void setAudioModeAsync({ playsInSilentMode: true });
+
+    return () => {
+      activeRequestId.current += 1;
+      activeRequestController.current?.abort();
+      disposeActivePlayback();
+    };
+  }, []);
+
+  function startPlayback(uri: string, cleanup: () => void, requestId: number) {
+    const player = createAudioPlayer(uri);
+    let playbackHasStarted = false;
+    activePlayer.current = player;
+    activeAudioCleanup.current = cleanup;
+
+    player.addListener('playbackStatusUpdate', (status) => {
+      if (activeRequestId.current !== requestId) {
+        return;
+      }
+
+      if (status.error) {
+        disposeActivePlayback();
+        setRequestError('Jarvis could not play the speech audio. Please try again.');
+        setSessionState((currentState) => transition(currentState, 'STOP'));
+        return;
+      }
+
+      if (status.playing && !playbackHasStarted) {
+        playbackHasStarted = true;
+        setSessionState((currentState) =>
+          transition(currentState, 'PLAYBACK_STARTED'),
+        );
+      }
+
+      if (status.didJustFinish) {
+        finishPlayback(requestId);
+      }
+    });
+
+    player.play();
+  }
+
+  // Stop cancels an in-flight request and immediately releases active audio.
   function handleStop() {
+    activeRequestId.current += 1;
+    activeRequestController.current?.abort();
+    activeRequestController.current = null;
+    disposeActivePlayback();
+    setIsRequestPending(false);
     setSessionState((currentState) => transition(currentState, 'STOP'));
   }
 
-  // Send the typed message to our FastAPI backend.
   async function handleSendMessage() {
+    const text = message.trim();
+    if (!text) {
+      return;
+    }
+
+    const requestId = activeRequestId.current + 1;
+    activeRequestId.current = requestId;
+    const controller = new AbortController();
+    activeRequestController.current = controller;
     setRequestError('');
     setIsRequestPending(true);
-    setSessionState((currentState) =>
-      transition(currentState, 'TEXT_SUBMITTED'),
-    );
+    setSessionState((currentState) => transition(currentState, 'TEXT_SUBMITTED'));
 
     try {
-      const response = await fetch('http://127.0.0.1:8000/chat', {
+      const chatResponse = await fetch(`${BACKEND_URL}/chat`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ message }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: text }),
+        signal: controller.signal,
       });
 
-      if (!response.ok) {
-        throw new Error('The backend rejected the request.');
+      if (!chatResponse.ok) {
+        throw new Error('Chat request failed.');
       }
 
-      const data: unknown = await response.json();
-
-      if (!hasChatResponse(data)) {
-        throw new Error('The backend returned an invalid response.');
+      const chatData: unknown = await chatResponse.json();
+      if (!hasChatResponse(chatData)) {
+        throw new Error('The backend returned an invalid chat response.');
       }
 
-      setJarvisResponse(data.response);
-      setSessionState((currentState) =>
-        transition(currentState, 'RESPONSE_READY'),
-      );
+      if (activeRequestId.current !== requestId) {
+        return;
+      }
 
-      // Text replies do not have real audio yet, so finish speaking shortly after.
-      setTimeout(() => {
-        setSessionState((currentState) =>
-          transition(currentState, 'SPEAKING_FINISHED'),
-        );
-      }, 1500);
-    } catch {
-      setRequestError('Jarvis could not reach the backend. Please try again.');
-      setSessionState((currentState) =>
-        transition(currentState, 'STOP'),
+      setJarvisResponse(chatData.response);
+
+      const ttsResponse = await fetch(`${BACKEND_URL}/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: chatData.response }),
+        signal: controller.signal,
+      });
+
+      if (!ttsResponse.ok) {
+        throw new Error('Speech request failed.');
+      }
+
+      const { uri, cleanup } = await saveAudioForPlayback(ttsResponse, requestId);
+      if (activeRequestId.current !== requestId) {
+        cleanup();
+        return;
+      }
+
+      startPlayback(uri, cleanup, requestId);
+    } catch (error) {
+      if (activeRequestId.current !== requestId || controller.signal.aborted) {
+        return;
+      }
+
+      setRequestError(
+        error instanceof Error && error.message === 'Speech request failed.'
+          ? 'Jarvis could not generate speech. Please try again.'
+          : 'Jarvis could not reach the backend. Please try again.',
       );
+      setSessionState((currentState) => transition(currentState, 'STOP'));
     } finally {
-      setIsRequestPending(false);
+      if (activeRequestId.current === requestId) {
+        activeRequestController.current = null;
+        setIsRequestPending(false);
+      }
     }
   }
 
@@ -122,26 +231,6 @@ export default function App() {
         }
       />
       <View style={{ height: 20 }} />
-      <Button
-        title="Start listening"
-        onPress={handleStartListening}
-        disabled={sessionState !== 'Idle'}
-      />
-      <Button
-        title="Finish speaking"
-        onPress={handleFinishSpeaking}
-        disabled={sessionState !== 'Listening'}
-      />
-      <Button
-        title="Response ready"
-        onPress={handleResponseReady}
-        disabled={sessionState !== 'Processing'}
-      />
-      <Button
-        title="Finish response"
-        onPress={handleFinishResponse}
-        disabled={sessionState !== 'Speaking'}
-      />
       <Button
         title="Stop"
         onPress={handleStop}
