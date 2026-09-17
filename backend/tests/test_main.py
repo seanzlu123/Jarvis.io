@@ -109,6 +109,7 @@ def test_chat_allows_cors_preflight_from_the_web_app():
 def test_tts_returns_mocked_mp3(monkeypatch):
     monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-elevenlabs-key")
     monkeypatch.setenv("ELEVENLABS_VOICE_ID", "fake-voice-id")
+    monkeypatch.delenv("ELEVENLABS_MODEL_ID", raising=False)
 
     fake_response = Mock(content=b"ID3pretend-mp3")
     fake_response.raise_for_status = Mock()
