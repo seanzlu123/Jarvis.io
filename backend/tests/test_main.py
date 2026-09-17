@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 import httpx
 
 import main
+import stt
 import tts
 
 
@@ -172,3 +173,59 @@ def test_tts_rejects_invalid_audio(monkeypatch):
 
     assert response.status_code == 502
     assert response.json() == {"detail": "Jarvis could not generate speech."}
+
+
+def test_stt_returns_a_provider_transcript(monkeypatch):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-elevenlabs-key")
+
+    fake_response = Mock()
+    fake_response.json.return_value = {"text": "Hello from recorded audio."}
+    fake_response.raise_for_status = Mock()
+    mock_post = Mock(return_value=fake_response)
+    monkeypatch.setattr(stt.httpx, "post", mock_post)
+
+    response = client.post(
+        "/stt",
+        files={"file": ("utterance.m4a", b"pretend-audio", "audio/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"transcript": "Hello from recorded audio."}
+    mock_post.assert_called_once_with(
+        "https://api.elevenlabs.io/v1/speech-to-text",
+        headers={"xi-api-key": "fake-elevenlabs-key"},
+        data={"model_id": "scribe_v2"},
+        files={"file": ("utterance.m4a", b"pretend-audio", "audio/mp4")},
+        timeout=60.0,
+    )
+
+
+def test_stt_reports_missing_configuration(monkeypatch):
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+
+    response = client.post(
+        "/stt",
+        files={"file": ("utterance.m4a", b"pretend-audio", "audio/mp4")},
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Jarvis speech recognition is not configured on this server.",
+    }
+
+
+def test_stt_hides_provider_errors(monkeypatch):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-elevenlabs-key")
+    monkeypatch.setattr(
+        stt.httpx,
+        "post",
+        Mock(side_effect=httpx.ConnectError("provider details")),
+    )
+
+    response = client.post(
+        "/stt",
+        files={"file": ("utterance.m4a", b"pretend-audio", "audio/mp4")},
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Jarvis could not transcribe the recording."}

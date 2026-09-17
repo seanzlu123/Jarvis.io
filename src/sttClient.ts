@@ -1,0 +1,87 @@
+import { File } from 'expo-file-system';
+import { Platform } from 'react-native';
+
+const BACKEND_URL = 'http://127.0.0.1:8000';
+
+function hasTranscript(data: unknown): data is { transcript: string } {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    'transcript' in data &&
+    typeof data.transcript === 'string' &&
+    data.transcript.trim().length > 0
+  );
+}
+
+export async function transcribeRecording(
+  recordingUri: string,
+  signal: AbortSignal,
+): Promise<string> {
+  let recording: Blob;
+  let filename: string;
+  let cleanup: () => void;
+
+  if (Platform.OS === 'web') {
+    // Web recordings are browser blob URLs, not Expo filesystem paths.
+    const response = await fetch(recordingUri);
+    if (!response.ok) {
+      throw new Error('The browser recording is unavailable.');
+    }
+
+    recording = await response.blob();
+    if (recording.size === 0) {
+      throw new Error('The browser recording was empty.');
+    }
+
+    filename = 'jarvis-utterance.webm';
+    cleanup = () => URL.revokeObjectURL(recordingUri);
+  } else {
+    // Native recordings live in Expo's cache as real files.
+    const recordingFile = new File(recordingUri);
+    if (!recordingFile.exists) {
+      throw new Error('The recording file is unavailable.');
+    }
+
+    recording = recordingFile;
+    filename = recordingFile.name || 'jarvis-utterance.m4a';
+    cleanup = () => {
+      try {
+        recordingFile.delete();
+      } catch {
+        // Recording files live in the cache; cleanup is best effort.
+      }
+    };
+  }
+
+  const formData = new FormData();
+  formData.append('file', recording, filename);
+
+  try {
+    const response = await fetch(`${BACKEND_URL}/stt`, {
+      method: 'POST',
+      body: formData,
+      signal,
+    });
+
+    if (!response.ok) {
+      throw new Error('Speech recognition request failed.');
+    }
+
+    const data: unknown = await response.json();
+    if (!hasTranscript(data)) {
+      throw new Error('The backend returned an invalid transcript.');
+    }
+
+    return data.transcript.trim();
+  } finally {
+    cleanup();
+  }
+}
+
+export function discardRecording(recordingUri: string) {
+  try {
+    new File(recordingUri).delete();
+  } catch {
+    // Recording files live in the cache; cleanup is best effort.
+  }
+}

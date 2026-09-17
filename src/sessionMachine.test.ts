@@ -3,16 +3,14 @@ import { describe, expect, it } from 'vitest';
 import { transition } from './sessionMachine';
 
 describe('transition', () => {
-  // Example 1: a valid event advances Jarvis to the expected next state.
-  it('moves from Idle to Listening when listening starts', () => {
-    const nextState = transition('Idle', 'START_LISTENING');
+  it('arms a voice session from Idle', () => {
+    const nextState = transition('Idle', 'VOICE_SESSION_STARTED');
 
     expect(nextState).toBe('Listening');
   });
 
-  // Example 2: the next valid event continues the normal conversation flow.
-  it('moves from Listening to Processing when the user finishes speaking', () => {
-    const nextState = transition('Listening', 'USER_FINISHED_SPEAKING');
+  it('moves from Listening to Processing when an utterance is captured', () => {
+    const nextState = transition('Listening', 'UTTERANCE_CAPTURED');
 
     expect(nextState).toBe('Processing');
   });
@@ -25,8 +23,24 @@ describe('transition', () => {
     expect(transition('Processing', 'PLAYBACK_STARTED')).toBe('Speaking');
   });
 
+  it('returns to Listening when a standalone transcript is received', () => {
+    expect(transition('Processing', 'TRANSCRIPT_RECEIVED')).toBe('Listening');
+  });
+
   it('moves from Speaking to Idle when speaking finishes', () => {
     expect(transition('Speaking', 'SPEAKING_FINISHED')).toBe('Idle');
+  });
+
+  it('keeps a voice session armed when its response finishes', () => {
+    expect(transition('Speaking', 'VOICE_RESPONSE_FINISHED')).toBe('Listening');
+  });
+
+  it('returns to Listening after a voice turn fails', () => {
+    expect(transition('Processing', 'VOICE_TURN_FAILED')).toBe('Listening');
+  });
+
+  it('returns to Listening when the user barges into Jarvis speaking', () => {
+    expect(transition('Speaking', 'BARGE_IN_STARTED')).toBe('Listening');
   });
 
   it.each(['Idle', 'Listening', 'Processing', 'Speaking'] as const)(

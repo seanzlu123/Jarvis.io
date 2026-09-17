@@ -1,15 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Platform, StyleSheet, Text, TextInput, View } from 'react-native';
 import {
+  AudioModule,
   createAudioPlayer,
+  RecordingPresets,
   setAudioModeAsync,
   type AudioPlayer,
+  useAudioRecorder,
+  useAudioRecorderState,
 } from 'expo-audio';
 import { File, Paths } from 'expo-file-system';
 
 import { transition, type SessionState } from './src/sessionMachine';
+import { discardRecording, transcribeRecording } from './src/sttClient';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
+
+type FinalizedRecording = {
+  requestId: number;
+  uri: string;
+};
 
 function hasChatResponse(data: unknown): data is { response: string } {
   return (
@@ -54,12 +64,17 @@ export default function App() {
   const [sessionState, setSessionState] = useState<SessionState>('Idle');
   const [message, setMessage] = useState('');
   const [jarvisResponse, setJarvisResponse] = useState('');
+  const [transcript, setTranscript] = useState('');
   const [requestError, setRequestError] = useState('');
   const [isRequestPending, setIsRequestPending] = useState(false);
   const activeRequestId = useRef(0);
   const activeRequestController = useRef<AbortController | null>(null);
   const activePlayer = useRef<AudioPlayer | null>(null);
   const activeAudioCleanup = useRef<(() => void) | null>(null);
+  const activeRecordingId = useRef<number | null>(null);
+  const pendingRecordingUri = useRef<string | null>(null);
+  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const recorderState = useAudioRecorderState(audioRecorder);
 
   function disposeActivePlayback() {
     const player = activePlayer.current;
@@ -129,11 +144,170 @@ export default function App() {
   // Stop cancels an in-flight request and immediately releases active audio.
   function handleStop() {
     activeRequestId.current += 1;
+    activeRecordingId.current = null;
     activeRequestController.current?.abort();
     activeRequestController.current = null;
+    if (recorderState.isRecording) {
+      void audioRecorder.stop();
+    }
+    if (pendingRecordingUri.current) {
+      discardRecording(pendingRecordingUri.current);
+      pendingRecordingUri.current = null;
+    }
     disposeActivePlayback();
     setIsRequestPending(false);
     setSessionState((currentState) => transition(currentState, 'STOP'));
+  }
+
+  async function handleStartVoiceSession() {
+    setRequestError('');
+
+    try {
+      const permission = await AudioModule.requestRecordingPermissionsAsync();
+      if (!permission.granted) {
+        setRequestError('Microphone permission is required for voice sessions.');
+        return;
+      }
+
+      await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
+      setSessionState((currentState) =>
+        transition(currentState, 'VOICE_SESSION_STARTED'),
+      );
+    } catch {
+      setRequestError('Jarvis could not prepare the microphone. Please try again.');
+    }
+  }
+
+  async function handleStartRecording() {
+    const requestId = activeRequestId.current + 1;
+    activeRequestId.current = requestId;
+    activeRecordingId.current = requestId;
+
+    try {
+      await audioRecorder.prepareToRecordAsync();
+      if (activeRequestId.current !== requestId) {
+        return;
+      }
+      audioRecorder.record();
+    } catch {
+      if (activeRequestId.current !== requestId) {
+        return;
+      }
+      activeRecordingId.current = null;
+      setRequestError('Jarvis could not start recording. Please try again.');
+    }
+  }
+
+  async function finalizeRecording(): Promise<FinalizedRecording | null> {
+    const requestId = activeRecordingId.current;
+    if (requestId === null) {
+      setRequestError('Jarvis could not identify the recording. Please try again.');
+      return null;
+    }
+
+    try {
+      await audioRecorder.stop();
+      const recordingUri = audioRecorder.uri;
+
+      if (activeRequestId.current !== requestId) {
+        if (recordingUri) {
+          discardRecording(recordingUri);
+        }
+        return null;
+      }
+
+      if (!recordingUri) {
+        setRequestError('Jarvis could not save the recording. Please try again.');
+        return null;
+      }
+
+      activeRecordingId.current = null;
+      return { requestId, uri: recordingUri };
+    } catch {
+      if (activeRequestId.current !== requestId) {
+        return null;
+      }
+      activeRecordingId.current = null;
+      setRequestError('Jarvis could not finish recording. Please try again.');
+      return null;
+    }
+  }
+
+  async function handleVoiceMicrophonePress() {
+    if (!recorderState.isRecording) {
+      await handleStartRecording();
+      return;
+    }
+
+    // Wait for Expo to finish writing the audio file locally
+    const recording = await finalizeRecording();
+
+    if (!recording) {
+      return;
+    }
+
+    // Keep the local URI so Stop can clean up this recording if needed.
+    pendingRecordingUri.current = recording.uri;
+
+    // This controller lets Stop cancel the /stt network request.
+    const controller = new AbortController();
+    activeRequestController.current = controller;
+
+    setRequestError('');
+    setIsRequestPending(true);
+
+    // Recording is now complete and has a valid URI.
+    // Microphone work ends here and processing begins.
+    setSessionState((currentState) =>
+      transition(currentState, 'UTTERANCE_CAPTURED'),
+    );
+
+    try {
+      // Upload the local recording to our backend.
+      // The backend returns only recognized transcript text.
+      const recognizedTranscript = await transcribeRecording(
+        recording.uri,
+        controller.signal,
+      );
+
+      // Stop may have happened while the upload was running.
+      // Ignore an old result rather than letting it update the new session.
+      if (activeRequestId.current !== recording.requestId) {
+        return;
+      }
+
+      // Upload helper already deleted the cache file after using it.
+      pendingRecordingUri.current = null;
+
+      // Show the recognized words in the app.
+      setTranscript(recognizedTranscript);
+
+      // This milestone ends after STT, so return to an armed voice session.
+      setSessionState((currentState) =>
+        transition(currentState, 'TRANSCRIPT_RECEIVED'),
+      );
+    } catch {
+      // Stop or a newer request makes this result stale, so it must not change UI.
+      if (
+        activeRequestId.current !== recording.requestId ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+
+      // A genuine STT failure returns the armed voice session to Listening.
+      setRequestError('Jarvis could not transcribe the recording. Please try again.');
+      setSessionState((currentState) =>
+        transition(currentState, 'VOICE_TURN_FAILED'),
+      );
+    } finally {
+      // Only the still-current turn may clear the shared request state.
+      if (activeRequestId.current === recording.requestId) {
+        activeRequestController.current = null;
+        pendingRecordingUri.current = null;
+        setIsRequestPending(false);
+      }
+    }
   }
 
   async function handleSendMessage() {
@@ -222,6 +396,7 @@ export default function App() {
         style={styles.messageInput}
       />
       <Text>Jarvis: {jarvisResponse}</Text>
+      {transcript ? <Text>Transcript: {transcript}</Text> : null}
       {requestError ? <Text style={styles.errorText}>{requestError}</Text> : null}
       <Button
         title="Send message"
@@ -231,6 +406,19 @@ export default function App() {
         }
       />
       <View style={{ height: 20 }} />
+      <Button
+        title="Start voice session"
+        onPress={handleStartVoiceSession}
+        disabled={sessionState !== 'Idle' || isRequestPending}
+      />
+      {sessionState === 'Listening' ? (
+        <Button
+          title={
+            recorderState.isRecording ? 'Finish recording' : 'Start recording'
+          }
+          onPress={handleVoiceMicrophonePress}
+        />
+      ) : null}
       <Button
         title="Stop"
         onPress={handleStop}

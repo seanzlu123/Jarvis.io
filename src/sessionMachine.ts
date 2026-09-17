@@ -3,10 +3,14 @@ export type SessionState = 'Idle' | 'Listening' | 'Processing' | 'Speaking';
 
 // Actions that can request a change in Jarvis's session state.
 export type SessionEvent =
-  | 'START_LISTENING'
-  | 'USER_FINISHED_SPEAKING'
+  | 'VOICE_SESSION_STARTED'
+  | 'UTTERANCE_CAPTURED'
   | 'PLAYBACK_STARTED'
   | 'SPEAKING_FINISHED'
+  | 'TRANSCRIPT_RECEIVED'
+  | 'VOICE_RESPONSE_FINISHED'
+  | 'BARGE_IN_STARTED'
+  | 'VOICE_TURN_FAILED'
   | 'TEXT_SUBMITTED'
   | 'STOP';
 
@@ -15,7 +19,8 @@ export function transition(
   state: SessionState,
   event: SessionEvent,
 ): SessionState {
-  if (state === 'Idle' && event === 'START_LISTENING') {
+  // A microphone permission-approved voice session is armed, not recording.
+  if (state === 'Idle' && event === 'VOICE_SESSION_STARTED') {
     return 'Listening';
   }
 
@@ -24,8 +29,8 @@ export function transition(
     return 'Processing';
   }
 
-  // Begin processing only after the user has finished speaking.
-  if (state === 'Listening' && event === 'USER_FINISHED_SPEAKING') {
+  // A finalized recording is ready for STT, Gemini, and then TTS processing.
+  if (state === 'Listening' && event === 'UTTERANCE_CAPTURED') {
     return 'Processing';
   }
 
@@ -33,8 +38,28 @@ export function transition(
     return 'Speaking';
   }
 
+  // A standalone STT turn is complete after its transcript is displayed.
+  if (state === 'Processing' && event === 'TRANSCRIPT_RECEIVED') {
+    return 'Listening';
+  }
+
+  // A voice-service failure keeps the session armed so the user can retry.
+  if (state === 'Processing' && event === 'VOICE_TURN_FAILED') {
+    return 'Listening';
+  }
+
   if (state === 'Speaking' && event === 'SPEAKING_FINISHED') {
     return 'Idle';
+  }
+
+  // Barge-in cancels Jarvis's current response and begins a new voice turn.
+  if (state === 'Speaking' && event === 'BARGE_IN_STARTED') {
+    return 'Listening';
+  }
+
+  // A completed voice response returns to an armed voice session.
+  if (state === 'Speaking' && event === 'VOICE_RESPONSE_FINISHED') {
+    return 'Listening';
   }
 
   // Stop cancels the current session and returns Jarvis to Idle.

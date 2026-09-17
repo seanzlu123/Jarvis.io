@@ -1,10 +1,11 @@
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from google import genai
 
 from tts import TTSConfigurationError, TTSSynthesisError, synthesize_speech
+from stt import STTConfigurationError, STTTranscriptionError, transcribe_speech
 
 #Load environment variables from .env file
 load_dotenv()
@@ -83,4 +84,26 @@ def tts(request: TTSRequest):
         raise HTTPException(
             status_code=502,
             detail="Jarvis could not generate speech.",
+        ) from None
+
+
+@app.post("/stt")
+def stt(file: UploadFile = File(...)):
+    """Transcribe one recorded utterance and return the provider-neutral result."""
+    try:
+        transcript = transcribe_speech(
+            file.file.read(),
+            file.filename or "recording",
+            file.content_type or "application/octet-stream",
+        )
+        return {"transcript": transcript}
+    except STTConfigurationError:
+        raise HTTPException(
+            status_code=503,
+            detail="Jarvis speech recognition is not configured on this server.",
+        ) from None
+    except STTTranscriptionError:
+        raise HTTPException(
+            status_code=502,
+            detail="Jarvis could not transcribe the recording.",
         ) from None
