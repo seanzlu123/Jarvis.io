@@ -21,6 +21,8 @@ type FinalizedRecording = {
   uri: string;
 };
 
+// Identifies the source of a turn so playback completion chooses the right state.
+type TurnKind = 'typed' | 'voice';
 function hasChatResponse(data: unknown): data is { response: string } {
   return (
     typeof data === 'object' &&
@@ -86,14 +88,22 @@ export default function App() {
     activeAudioCleanup.current = null;
   }
 
-  function finishPlayback(requestId: number) {
+  function finishPlayback(requestId: number, turnKind: TurnKind) {
+    // An old/cancelled player must not change the current session.
     if (activeRequestId.current !== requestId) {
       return;
     }
 
+    // Typed replies end the interaction; voice replies return to armed Listening.
+    const completionEvent =
+      turnKind === 'voice'
+        ? 'VOICE_RESPONSE_FINISHED'
+        : 'SPEAKING_FINISHED';
+
     disposeActivePlayback();
+    // The state machine owns the next phase decision.
     setSessionState((currentState) =>
-      transition(currentState, 'SPEAKING_FINISHED'),
+      transition(currentState, completionEvent),
     );
   }
 
@@ -108,7 +118,12 @@ export default function App() {
     };
   }, []);
 
-  function startPlayback(uri: string, cleanup: () => void, requestId: number) {
+  function startPlayback(
+    uri: string,
+    cleanup: () => void,
+    requestId: number,
+    turnKind: TurnKind,
+  ) {
     const player = createAudioPlayer(uri);
     let playbackHasStarted = false;
     activePlayer.current = player;
@@ -134,7 +149,7 @@ export default function App() {
       }
 
       if (status.didJustFinish) {
-        finishPlayback(requestId);
+        finishPlayback(requestId, turnKind);
       }
     });
 
@@ -282,9 +297,12 @@ export default function App() {
       // Show the recognized words in the app.
       setTranscript(recognizedTranscript);
 
-      // This milestone ends after STT, so return to an armed voice session.
-      setSessionState((currentState) =>
-        transition(currentState, 'TRANSCRIPT_RECEIVED'),
+      // Keep Processing active while the shared Gemini/TTS path handles this voice turn.
+      await requestReplyAndPlayback(
+        recognizedTranscript,
+        recording.requestId,
+        controller,
+        'voice',
       );
     } catch {
       // Stop or a newer request makes this result stale, so it must not change UI.
@@ -295,8 +313,8 @@ export default function App() {
         return;
       }
 
-      // A genuine STT failure returns the armed voice session to Listening.
-      setRequestError('Jarvis could not transcribe the recording. Please try again.');
+      // A failed STT, Gemini, or TTS step returns the armed voice session to Listening.
+      setRequestError('Jarvis could not complete the voice request. Please try again.');
       setSessionState((currentState) =>
         transition(currentState, 'VOICE_TURN_FAILED'),
       );
@@ -308,6 +326,57 @@ export default function App() {
         setIsRequestPending(false);
       }
     }
+  }
+
+  async function requestReplyAndPlayback(
+    text: string,
+    requestId: number,
+    controller: AbortController,
+    turnKind: TurnKind,
+  ) {
+    // Both typed messages and STT transcripts use this one Gemini request path.
+    const chatResponse = await fetch(`${BACKEND_URL}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: text }),
+      signal: controller.signal,
+    });
+
+    if (!chatResponse.ok) {
+      throw new Error('Chat request failed.');
+    }
+
+    const chatData: unknown = await chatResponse.json();
+    if (!hasChatResponse(chatData)) {
+      throw new Error('The backend returned an invalid chat response.');
+    }
+
+    // Stop or a newer turn may have invalidated this request while Gemini ran.
+    if (activeRequestId.current !== requestId) {
+      return;
+    }
+
+    setJarvisResponse(chatData.response);
+
+    const ttsResponse = await fetch(`${BACKEND_URL}/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: chatData.response }),
+      signal: controller.signal,
+    });
+
+    if (!ttsResponse.ok) {
+      throw new Error('Speech request failed.');
+    }
+
+    const { uri, cleanup } = await saveAudioForPlayback(ttsResponse, requestId);
+    if (activeRequestId.current !== requestId) {
+      cleanup();
+      return;
+    }
+
+    // The player carries the source of the turn to its completion callback.
+    startPlayback(uri, cleanup, requestId, turnKind);
   }
 
   async function handleSendMessage() {
@@ -325,46 +394,7 @@ export default function App() {
     setSessionState((currentState) => transition(currentState, 'TEXT_SUBMITTED'));
 
     try {
-      const chatResponse = await fetch(`${BACKEND_URL}/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text }),
-        signal: controller.signal,
-      });
-
-      if (!chatResponse.ok) {
-        throw new Error('Chat request failed.');
-      }
-
-      const chatData: unknown = await chatResponse.json();
-      if (!hasChatResponse(chatData)) {
-        throw new Error('The backend returned an invalid chat response.');
-      }
-
-      if (activeRequestId.current !== requestId) {
-        return;
-      }
-
-      setJarvisResponse(chatData.response);
-
-      const ttsResponse = await fetch(`${BACKEND_URL}/tts`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: chatData.response }),
-        signal: controller.signal,
-      });
-
-      if (!ttsResponse.ok) {
-        throw new Error('Speech request failed.');
-      }
-
-      const { uri, cleanup } = await saveAudioForPlayback(ttsResponse, requestId);
-      if (activeRequestId.current !== requestId) {
-        cleanup();
-        return;
-      }
-
-      startPlayback(uri, cleanup, requestId);
+      await requestReplyAndPlayback(text, requestId, controller, 'typed');
     } catch (error) {
       if (activeRequestId.current !== requestId || controller.signal.aborted) {
         return;
