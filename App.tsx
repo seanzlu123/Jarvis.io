@@ -23,6 +23,14 @@ type FinalizedRecording = {
 
 // Identifies the source of a turn so playback completion chooses the right state.
 type TurnKind = 'typed' | 'voice';
+
+// Expo supplies local audio-level readings only while the recorder is active.
+// Endpointing logic will later consume recorderState.metering through this setting.
+const AUTOMATIC_RECORDING_OPTIONS = {
+  ...RecordingPresets.HIGH_QUALITY,
+  isMeteringEnabled: true,
+};
+
 function hasChatResponse(data: unknown): data is { response: string } {
   return (
     typeof data === 'object' &&
@@ -75,7 +83,8 @@ export default function App() {
   const activeAudioCleanup = useRef<(() => void) | null>(null);
   const activeRecordingId = useRef<number | null>(null);
   const pendingRecordingUri = useRef<string | null>(null);
-  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  // Existing push-to-talk recording keeps working; metering simply adds observations.
+  const audioRecorder = useAudioRecorder(AUTOMATIC_RECORDING_OPTIONS);
   const recorderState = useAudioRecorderState(audioRecorder);
 
   function disposeActivePlayback() {
