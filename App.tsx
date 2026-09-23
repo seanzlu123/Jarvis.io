@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Platform, StyleSheet, Text, TextInput, View } from 'react-native';
+import {
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { StatusBar } from 'expo-status-bar';
 import {
   AudioModule,
   createAudioPlayer,
@@ -10,9 +19,12 @@ import {
   useAudioRecorderState,
 } from 'expo-audio';
 import { File, Paths } from 'expo-file-system';
+import { LinearGradient } from 'expo-linear-gradient';
 
 import { transition, type SessionState } from './src/sessionMachine';
 import { discardRecording, transcribeRecording } from './src/sttClient';
+import { AmbientParticles } from './src/components/AmbientParticles';
+import { JarvisOrb } from './src/components/JarvisOrb';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 
@@ -38,6 +50,39 @@ function hasChatResponse(data: unknown): data is { response: string } {
     'response' in data &&
     typeof data.response === 'string'
   );
+}
+
+// This copy is only presentation. Session transitions still live in sessionMachine.ts.
+function getHeroCopy(state: SessionState, isRecording: boolean) {
+  if (state === 'Listening') {
+    return {
+      greeting: isRecording ? 'I am listening' : 'Hello Sean',
+      headline: isRecording ? 'Take your time.' : 'How can I help\nyou today?',
+      status: isRecording ? 'Recording' : 'Tap the waveform to speak',
+    };
+  }
+
+  if (state === 'Processing') {
+    return {
+      greeting: 'One moment',
+      headline: 'I am thinking\nthis through.',
+      status: 'Processing your request',
+    };
+  }
+
+  if (state === 'Speaking') {
+    return {
+      greeting: 'Jarvis',
+      headline: 'Here is what\nI found.',
+      status: 'Speaking',
+    };
+  }
+
+  return {
+    greeting: 'Hello Sean',
+    headline: 'How can I help\nyou today?',
+    status: '',
+  };
 }
 
 async function saveAudioForPlayback(
@@ -423,65 +468,364 @@ export default function App() {
     }
   }
 
+  const heroCopy = getHeroCopy(sessionState, recorderState.isRecording);
+  const hasTypedMessage = message.trim() !== '';
+  const composerShowsStop =
+    sessionState === 'Processing' || sessionState === 'Speaking';
+
+  // The source of truth stays unchanged. This wrapper only maps the single
+  // reference-style waveform control to the existing controls users already had.
+  function handleComposerAction() {
+    if (composerShowsStop) {
+      handleStop();
+      return;
+    }
+
+    if (sessionState === 'Listening') {
+      void handleVoiceMicrophonePress();
+      return;
+    }
+
+    if (hasTypedMessage) {
+      void handleSendMessage();
+      return;
+    }
+
+    void handleStartVoiceSession();
+  }
+
+  const composerActionLabel = composerShowsStop
+    ? 'Stop current session'
+    : sessionState === 'Listening'
+      ? recorderState.isRecording
+        ? 'Finish recording'
+        : 'Start recording'
+      : hasTypedMessage
+        ? 'Send message'
+        : 'Start voice session';
+
   return (
-    <View style={styles.container}>
-      <Text>Jarvis.io</Text>
-      <Text>Session: {sessionState}</Text>
-      <TextInput
-        value={message}
-        onChangeText={setMessage}
-        placeholder="Type your message here"
-        editable={!isRequestPending}
-        style={styles.messageInput}
-      />
-      <Text>Jarvis: {jarvisResponse}</Text>
-      {transcript ? <Text>Transcript: {transcript}</Text> : null}
-      {requestError ? <Text style={styles.errorText}>{requestError}</Text> : null}
-      <Button
-        title="Send message"
-        onPress={handleSendMessage}
-        disabled={
-          message.trim() === '' || sessionState !== 'Idle' || isRequestPending
-        }
-      />
-      <View style={{ height: 20 }} />
-      <Button
-        title="Start voice session"
-        onPress={handleStartVoiceSession}
-        disabled={sessionState !== 'Idle' || isRequestPending}
-      />
-      {sessionState === 'Listening' ? (
-        <Button
-          title={
-            recorderState.isRecording ? 'Finish recording' : 'Start recording'
-          }
-          onPress={handleVoiceMicrophonePress}
-        />
-      ) : null}
-      <Button
-        title="Stop"
-        onPress={handleStop}
-        disabled={sessionState === 'Idle'}
-      />
-    </View>
+    <LinearGradient
+      colors={['#010207', '#02040d', '#020817', '#041737']}
+      locations={[0, 0.42, 0.72, 1]}
+      style={styles.appBackground}
+    >
+      <StatusBar style="light" />
+      <View pointerEvents="none" style={styles.orbHaze} />
+      <AmbientParticles />
+      <View pointerEvents="none" style={styles.bottomAtmosphere} />
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.mobileFrame}>
+          <View style={styles.hero}>
+            <JarvisOrb hasError={requestError !== ''} state={sessionState} />
+            <Text style={styles.greeting}>{heroCopy.greeting}</Text>
+            <Text style={styles.headline}>{heroCopy.headline}</Text>
+            {heroCopy.status ? (
+              <Text style={styles.stateStatus}>{heroCopy.status}</Text>
+            ) : null}
+          </View>
+
+          <View style={styles.conversationSpace}>
+            {transcript || jarvisResponse || requestError ? (
+              <View style={styles.conversationPanel}>
+                {transcript ? (
+                  <View style={styles.transcriptBlock}>
+                    <Text style={styles.contentLabel}>YOU SAID</Text>
+                    <Text style={styles.transcriptText}>{transcript}</Text>
+                  </View>
+                ) : null}
+                {jarvisResponse ? (
+                  <View>
+                    <Text style={styles.contentLabel}>JARVIS</Text>
+                    <Text style={styles.responseText}>{jarvisResponse}</Text>
+                  </View>
+                ) : null}
+                {requestError ? (
+                  <View style={styles.errorRow}>
+                    <View style={styles.errorDot} />
+                    <Text style={styles.errorText}>{requestError}</Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+
+          {sessionState === 'Listening' ? (
+            <Pressable
+              accessibilityLabel="End voice session"
+              onPress={handleStop}
+              style={({ pressed }) => [
+                styles.endSessionControl,
+                pressed && styles.endSessionPressed,
+              ]}
+            >
+              <Text style={styles.endSessionText}>End voice session</Text>
+            </Pressable>
+          ) : null}
+
+          <LinearGradient
+            colors={['rgba(5, 62, 151, 0)', 'rgba(15, 103, 201, 0.22)', 'rgba(80, 164, 239, 0.54)']}
+            locations={[0, 0.38, 1]}
+            pointerEvents="box-none"
+            style={styles.composerGlow}
+          >
+            <LinearGradient
+              colors={['rgba(19, 66, 120, 0.92)', 'rgba(37, 132, 225, 0.76)']}
+              end={{ x: 1, y: 1 }}
+              start={{ x: 0, y: 0 }}
+              style={styles.composer}
+            >
+              <TextInput
+                editable={!isRequestPending}
+                onChangeText={setMessage}
+                onSubmitEditing={() => {
+                  if (sessionState === 'Idle' && hasTypedMessage) {
+                    void handleSendMessage();
+                  }
+                }}
+                placeholder="Ask anything..."
+                placeholderTextColor="#d3e7ff"
+                returnKeyType="send"
+                style={styles.messageInput}
+                value={message}
+              />
+              <Pressable
+                accessibilityLabel={composerActionLabel}
+                disabled={isRequestPending && !composerShowsStop}
+                onPress={handleComposerAction}
+                style={({ pressed }) => [
+                  styles.composerAction,
+                  recorderState.isRecording && styles.composerActionRecording,
+                  pressed && styles.composerActionPressed,
+                ]}
+              >
+                {composerShowsStop ? (
+                  <View style={styles.stopSquare} />
+                ) : hasTypedMessage && sessionState === 'Idle' ? (
+                  <Text style={styles.sendControlText}>↑</Text>
+                ) : (
+                  <View style={styles.waveform}>
+                    <View style={[styles.waveBar, styles.waveBarShort]} />
+                    <View style={[styles.waveBar, styles.waveBarTall]} />
+                    <View style={[styles.waveBar, styles.waveBarMid]} />
+                    <View style={[styles.waveBar, styles.waveBarTall]} />
+                    <View style={[styles.waveBar, styles.waveBarShort]} />
+                  </View>
+                )}
+              </Pressable>
+            </LinearGradient>
+          </LinearGradient>
+        </View>
+      </ScrollView>
+    </LinearGradient>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  appBackground: {
     flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
-  messageInput: {
-    height: 40,
-    width: '80%',
-    marginBottom: 10,
+  orbHaze: {
+    backgroundColor: '#0e65d1',
+    borderRadius: 260,
+    height: 290,
+    left: '50%',
+    marginLeft: -250,
+    opacity: 0.1,
+    position: 'absolute',
+    top: 48,
+    width: 500,
+  },
+  bottomAtmosphere: {
+    backgroundColor: '#197ee1',
+    borderRadius: 500,
+    bottom: -280,
+    height: 440,
+    left: '50%',
+    marginLeft: -360,
+    opacity: 0.18,
+    position: 'absolute',
+    width: 720,
+  },
+  scrollContent: {
+    alignItems: 'center',
+    flexGrow: 1,
+  },
+  mobileFrame: {
+    alignSelf: 'stretch',
+    flex: 1,
+    maxWidth: 480,
+    minHeight: 720,
+    width: '100%',
+  },
+  hero: {
+    alignItems: 'center',
+    marginTop: 58,
+  },
+  greeting: {
+    color: '#c9ccd2',
+    fontSize: 22,
+    fontWeight: '400',
+    marginTop: -3,
+  },
+  headline: {
+    color: '#f8f9fc',
+    fontSize: 46,
+    fontWeight: '600',
+    letterSpacing: -1.7,
+    lineHeight: 52,
+    marginTop: 34,
+    textAlign: 'center',
+  },
+  stateStatus: {
+    color: '#a7dffb',
+    fontSize: 13,
+    marginTop: 14,
+  },
+  conversationSpace: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingHorizontal: 26,
+    paddingVertical: 20,
+  },
+  conversationPanel: {
+    backgroundColor: 'rgba(4, 16, 36, 0.72)',
+    borderColor: 'rgba(127, 201, 255, 0.24)',
+    borderRadius: 18,
     borderWidth: 1,
-    borderColor: 'gray',
-    paddingHorizontal: 10,
+    gap: 15,
+    padding: 17,
+  },
+  transcriptBlock: {
+    borderBottomColor: 'rgba(127, 201, 255, 0.18)',
+    borderBottomWidth: 1,
+    paddingBottom: 14,
+  },
+  contentLabel: {
+    color: '#7fd4ff',
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.5,
+    marginBottom: 7,
+  },
+  transcriptText: {
+    color: '#b9cbd6',
+    fontSize: 14,
+    lineHeight: 21,
+  },
+  responseText: {
+    color: '#f4f9ff',
+    fontSize: 16,
+    lineHeight: 24,
+  },
+  errorRow: {
+    alignItems: 'flex-start',
+    backgroundColor: 'rgba(79, 21, 38, 0.72)',
+    borderRadius: 10,
+    flexDirection: 'row',
+    gap: 9,
+    padding: 11,
+  },
+  errorDot: {
+    backgroundColor: '#fb7185',
+    borderRadius: 4,
+    height: 8,
+    marginTop: 5,
+    width: 8,
   },
   errorText: {
-    color: 'crimson',
+    color: '#ffc0c9',
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  endSessionControl: {
+    alignSelf: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+  },
+  endSessionPressed: {
+    opacity: 0.6,
+  },
+  endSessionText: {
+    color: '#8fb8d6',
+    fontSize: 12,
+  },
+  stopSquare: {
+    backgroundColor: '#ecf7ff',
+    borderRadius: 2,
+    height: 13,
+    width: 13,
+  },
+  composerGlow: {
+    justifyContent: 'flex-end',
+    minHeight: 210,
+    paddingBottom: 28,
+    paddingHorizontal: 26,
+    paddingTop: 68,
+  },
+  composer: {
+    alignItems: 'center',
+    borderColor: 'rgba(225, 244, 255, 0.48)',
+    borderRadius: 36,
+    borderWidth: 1,
+    flexDirection: 'row',
+    minHeight: 68,
+    paddingLeft: 21,
+    paddingRight: 8,
+    shadowColor: '#9de0ff',
+    shadowOpacity: 0.45,
+    shadowRadius: 24,
+  },
+  messageInput: {
+    color: '#ffffff',
+    flex: 1,
+    fontSize: 18,
+    minHeight: 58,
+    paddingRight: 8,
+  },
+  composerAction: {
+    alignItems: 'center',
+    borderRadius: 27,
+    height: 54,
+    justifyContent: 'center',
+    width: 54,
+  },
+  composerActionRecording: {
+    backgroundColor: 'rgba(192, 246, 255, 0.2)',
+  },
+  composerActionPressed: {
+    opacity: 0.72,
+    transform: [{ scale: 0.94 }],
+  },
+  sendControlText: {
+    color: '#f2fbff',
+    fontSize: 29,
+    fontWeight: '300',
+    marginTop: -5,
+  },
+  waveform: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 4,
+    height: 32,
+  },
+  waveBar: {
+    backgroundColor: '#f5fbff',
+    borderRadius: 2,
+    width: 3,
+  },
+  waveBarShort: {
+    height: 13,
+  },
+  waveBarMid: {
+    height: 22,
+  },
+  waveBarTall: {
+    height: 30,
   },
 });
