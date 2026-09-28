@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
@@ -116,6 +117,7 @@ async function saveAudioForPlayback(
 }
 
 export default function App() {
+  const { width: viewportWidth } = useWindowDimensions();
   const [sessionState, setSessionState] = useState<SessionState>('Idle');
   const [message, setMessage] = useState('');
   const [jarvisResponse, setJarvisResponse] = useState('');
@@ -506,20 +508,23 @@ export default function App() {
 
   return (
     <LinearGradient
-      colors={['#010207', '#02040d', '#020817', '#041737']}
-      locations={[0, 0.42, 0.72, 1]}
+      colors={['#000000', '#010103', '#010308', '#02070d']}
+      locations={[0, 0.46, 0.78, 1]}
       style={styles.appBackground}
     >
       <StatusBar style="light" />
-      <View pointerEvents="none" style={styles.orbHaze} />
-      <AmbientParticles />
-      <View pointerEvents="none" style={styles.bottomAtmosphere} />
+      <AmbientParticles state={sessionState} />
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.mobileFrame}>
+        <View
+          style={[
+            styles.mobileFrame,
+            { width: Math.min(viewportWidth, 480) },
+          ]}
+        >
           <View style={styles.hero}>
             <JarvisOrb hasError={requestError !== ''} state={sessionState} />
             <Text style={styles.greeting}>{heroCopy.greeting}</Text>
@@ -567,14 +572,9 @@ export default function App() {
             </Pressable>
           ) : null}
 
-          <LinearGradient
-            colors={['rgba(5, 62, 151, 0)', 'rgba(15, 103, 201, 0.22)', 'rgba(80, 164, 239, 0.54)']}
-            locations={[0, 0.38, 1]}
-            pointerEvents="box-none"
-            style={styles.composerGlow}
-          >
+          <View pointerEvents="box-none" style={styles.composerGlow}>
             <LinearGradient
-              colors={['rgba(19, 66, 120, 0.92)', 'rgba(37, 132, 225, 0.76)']}
+              colors={['rgba(17, 55, 99, 0.68)', 'rgba(30, 113, 199, 0.58)']}
               end={{ x: 1, y: 1 }}
               start={{ x: 0, y: 0 }}
               style={styles.composer}
@@ -618,7 +618,7 @@ export default function App() {
                 )}
               </Pressable>
             </LinearGradient>
-          </LinearGradient>
+          </View>
         </View>
       </ScrollView>
     </LinearGradient>
@@ -629,56 +629,34 @@ const styles = StyleSheet.create({
   appBackground: {
     flex: 1,
   },
-  orbHaze: {
-    backgroundColor: '#0e65d1',
-    borderRadius: 260,
-    height: 290,
-    left: '50%',
-    marginLeft: -250,
-    opacity: 0.1,
-    position: 'absolute',
-    top: 48,
-    width: 500,
-  },
-  bottomAtmosphere: {
-    backgroundColor: '#197ee1',
-    borderRadius: 500,
-    bottom: -280,
-    height: 440,
-    left: '50%',
-    marginLeft: -360,
-    opacity: 0.18,
-    position: 'absolute',
-    width: 720,
-  },
   scrollContent: {
     alignItems: 'center',
     flexGrow: 1,
+    width: '100%',
   },
   mobileFrame: {
-    alignSelf: 'stretch',
+    alignSelf: 'center',
     flex: 1,
     maxWidth: 480,
     minHeight: 720,
-    width: '100%',
   },
   hero: {
     alignItems: 'center',
-    marginTop: 58,
+    marginTop: 28,
   },
   greeting: {
     color: '#c9ccd2',
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '400',
-    marginTop: -3,
+    marginTop: -2,
   },
   headline: {
     color: '#f8f9fc',
-    fontSize: 46,
-    fontWeight: '600',
-    letterSpacing: -1.7,
-    lineHeight: 52,
-    marginTop: 34,
+    fontSize: 40,
+    fontWeight: '500',
+    letterSpacing: -1.25,
+    lineHeight: 46,
+    marginTop: 24,
     textAlign: 'center',
   },
   stateStatus: {
@@ -763,14 +741,14 @@ const styles = StyleSheet.create({
   },
   composerGlow: {
     justifyContent: 'flex-end',
-    minHeight: 210,
+    minHeight: 168,
     paddingBottom: 28,
     paddingHorizontal: 26,
-    paddingTop: 68,
+    paddingTop: 42,
   },
   composer: {
     alignItems: 'center',
-    borderColor: 'rgba(225, 244, 255, 0.48)',
+    borderColor: 'rgba(225, 244, 255, 0.38)',
     borderRadius: 36,
     borderWidth: 1,
     flexDirection: 'row',
@@ -778,7 +756,7 @@ const styles = StyleSheet.create({
     paddingLeft: 21,
     paddingRight: 8,
     shadowColor: '#9de0ff',
-    shadowOpacity: 0.45,
+    shadowOpacity: 0.3,
     shadowRadius: 24,
   },
   messageInput: {
