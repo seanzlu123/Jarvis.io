@@ -78,7 +78,30 @@ export async function transcribeRecording(
   }
 }
 
+export async function verifyRecordingResource(recordingUri: string) {
+  try {
+    if (Platform.OS === 'web') {
+      const response = await fetch(recordingUri);
+      if (!response.ok) {
+        return false;
+      }
+
+      return (await response.blob()).size > 0;
+    }
+
+    const recordingFile = new File(recordingUri);
+    return recordingFile.exists && recordingFile.size > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function discardRecording(recordingUri: string) {
+  if (Platform.OS === 'web') {
+    URL.revokeObjectURL(recordingUri);
+    return;
+  }
+
   try {
     new File(recordingUri).delete();
   } catch {

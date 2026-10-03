@@ -22,23 +22,32 @@ import {
 import { File, Paths } from 'expo-file-system';
 import { LinearGradient } from 'expo-linear-gradient';
 
+import { classifyAudioMeterReading } from './src/audioMetering';
 import { transition, type SessionState } from './src/sessionMachine';
-import { discardRecording, transcribeRecording } from './src/sttClient';
+import {
+  createEndpointingState,
+  observeEndpointing,
+} from './src/endpointing';
+import {
+  discardRecording,
+  transcribeRecording,
+  verifyRecordingResource,
+} from './src/sttClient';
+import {
+  finalizeRecordingResource,
+  type FinalizedRecording,
+} from './src/voiceRecordingLifecycle';
 import { AmbientParticles } from './src/components/AmbientParticles';
 import { JarvisOrb } from './src/components/JarvisOrb';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
-
-type FinalizedRecording = {
-  requestId: number;
-  uri: string;
-};
+const AUDIO_METER_POLL_INTERVAL_MS = 100;
+const END_OF_TURN_SILENCE_MS = 1_200;
 
 // Identifies the source of a turn so playback completion chooses the right state.
 type TurnKind = 'typed' | 'voice';
 
 // Expo supplies local audio-level readings only while the recorder is active.
-// Endpointing logic will later consume recorderState.metering through this setting.
 const AUTOMATIC_RECORDING_OPTIONS = {
   ...RecordingPresets.HIGH_QUALITY,
   isMeteringEnabled: true,
@@ -129,10 +138,40 @@ export default function App() {
   const activePlayer = useRef<AudioPlayer | null>(null);
   const activeAudioCleanup = useRef<(() => void) | null>(null);
   const activeRecordingId = useRef<number | null>(null);
+  const finalizingRecordingId = useRef<number | null>(null);
+  const recorderStopPromise = useRef<Promise<string | null> | null>(null);
   const pendingRecordingUri = useRef<string | null>(null);
-  // Existing push-to-talk recording keeps working; metering simply adds observations.
+  const endpointingState = useRef(createEndpointingState());
   const audioRecorder = useAudioRecorder(AUTOMATIC_RECORDING_OPTIONS);
-  const recorderState = useAudioRecorderState(audioRecorder);
+  const recorderState = useAudioRecorderState(
+    audioRecorder,
+    AUDIO_METER_POLL_INTERVAL_MS,
+  );
+
+  function resetEndpointingMonitor() {
+    endpointingState.current = createEndpointingState();
+  }
+
+  function stopRecorderAndGetUri(): Promise<string | null> {
+    const existingStop = recorderStopPromise.current;
+    if (existingStop) {
+      return existingStop;
+    }
+
+    const stopPromise = audioRecorder.stop().then(() => audioRecorder.uri);
+    recorderStopPromise.current = stopPromise;
+    void stopPromise
+      .finally(() => {
+        if (recorderStopPromise.current === stopPromise) {
+          recorderStopPromise.current = null;
+        }
+      })
+      .catch(() => {
+        // The caller that initiated the stop owns user-facing error handling.
+      });
+
+    return stopPromise;
+  }
 
   function disposeActivePlayback() {
     const player = activePlayer.current;
@@ -161,6 +200,11 @@ export default function App() {
     setSessionState((currentState) =>
       transition(currentState, completionEvent),
     );
+
+    if (turnKind === 'voice') {
+      // A completed voice response immediately arms the next automatic turn.
+      void handleStartRecording();
+    }
   }
 
   useEffect(() => {
@@ -168,11 +212,79 @@ export default function App() {
     void setAudioModeAsync({ playsInSilentMode: true });
 
     return () => {
+      const shouldStopRecorder =
+        activeRecordingId.current !== null ||
+        recorderStopPromise.current !== null ||
+        audioRecorder.getStatus().isRecording;
+
       activeRequestId.current += 1;
+      activeRecordingId.current = null;
+      finalizingRecordingId.current = null;
       activeRequestController.current?.abort();
+      if (shouldStopRecorder) {
+        void stopRecorderAndGetUri()
+          .then((uri) => {
+            if (uri) {
+              discardRecording(uri);
+            }
+          })
+          .catch(() => {
+            // Component teardown cannot surface a recorder error.
+          });
+      }
+      if (pendingRecordingUri.current) {
+        discardRecording(pendingRecordingUri.current);
+        pendingRecordingUri.current = null;
+      }
       disposeActivePlayback();
     };
   }, []);
+
+  useEffect(() => {
+    const recordingId = activeRecordingId.current;
+    const rawMeterDb = recorderState.metering;
+
+    // Meter callbacks from stopped, replaced, or non-listening recordings are stale.
+    if (
+      sessionState !== 'Listening' ||
+      !recorderState.isRecording ||
+      recordingId === null ||
+      activeRequestId.current !== recordingId ||
+      rawMeterDb === undefined
+    ) {
+      return;
+    }
+
+    const meterObservation = classifyAudioMeterReading(rawMeterDb);
+    if (!meterObservation) {
+      return;
+    }
+
+    // Recorder duration is monotonic within one recording and gives the policy
+    // a stable clock without creating a second timer.
+    const observedAtMs = recorderState.durationMillis;
+    const endpointingResult = observeEndpointing(
+      endpointingState.current,
+      {
+        isSpeech: meterObservation.isSpeech,
+        observedAtMs,
+      },
+      { endOfTurnSilenceMs: END_OF_TURN_SILENCE_MS },
+    );
+    endpointingState.current = endpointingResult.state;
+
+    if (
+      endpointingResult.decision === 'END_UTTERANCE' &&
+      finalizingRecordingId.current === null
+    ) {
+      requestVoiceRecordingFinalization(recordingId);
+    }
+  }, [
+    recorderState.durationMillis,
+    recorderState.isRecording,
+    recorderState.metering,
+    sessionState,
+  ]);
 
   function startPlayback(
     uri: string,
@@ -214,12 +326,29 @@ export default function App() {
 
   // Stop cancels an in-flight request and immediately releases active audio.
   function handleStop() {
+    const shouldStopRecorder =
+      activeRecordingId.current !== null ||
+      recorderStopPromise.current !== null ||
+      audioRecorder.getStatus().isRecording;
+
+    // Invalidate first so every later recorder/network/playback continuation
+    // observes a stale request before it can mutate the session.
     activeRequestId.current += 1;
     activeRecordingId.current = null;
+    finalizingRecordingId.current = null;
+    resetEndpointingMonitor();
     activeRequestController.current?.abort();
     activeRequestController.current = null;
-    if (recorderState.isRecording) {
-      void audioRecorder.stop();
+    if (shouldStopRecorder) {
+      void stopRecorderAndGetUri()
+        .then((uri) => {
+          if (uri) {
+            discardRecording(uri);
+          }
+        })
+        .catch(() => {
+          // The session is already invalidated and Idle; cleanup is best effort.
+        });
     }
     if (pendingRecordingUri.current) {
       discardRecording(pendingRecordingUri.current);
@@ -231,30 +360,63 @@ export default function App() {
   }
 
   async function handleStartVoiceSession() {
+    const sessionStartId = activeRequestId.current + 1;
+    activeRequestId.current = sessionStartId;
     setRequestError('');
 
     try {
       const permission = await AudioModule.requestRecordingPermissionsAsync();
+      if (activeRequestId.current !== sessionStartId) {
+        return;
+      }
       if (!permission.granted) {
         setRequestError('Microphone permission is required for voice sessions.');
         return;
       }
 
       await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
+      if (activeRequestId.current !== sessionStartId) {
+        return;
+      }
+      resetEndpointingMonitor();
       setSessionState((currentState) =>
         transition(currentState, 'VOICE_SESSION_STARTED'),
       );
+      await handleStartRecording();
     } catch {
+      if (activeRequestId.current !== sessionStartId) {
+        return;
+      }
       setRequestError('Jarvis could not prepare the microphone. Please try again.');
     }
   }
 
   async function handleStartRecording() {
+    if (
+      activeRecordingId.current !== null ||
+      finalizingRecordingId.current !== null
+    ) {
+      return;
+    }
+
     const requestId = activeRequestId.current + 1;
     activeRequestId.current = requestId;
     activeRecordingId.current = requestId;
+    resetEndpointingMonitor();
 
     try {
+      const pendingStop = recorderStopPromise.current;
+      if (pendingStop) {
+        try {
+          await pendingStop;
+        } catch {
+          // A fresh prepare below is the authoritative recovery attempt.
+        }
+      }
+      if (activeRequestId.current !== requestId) {
+        return;
+      }
+
       await audioRecorder.prepareToRecordAsync();
       if (activeRequestId.current !== requestId) {
         return;
@@ -265,55 +427,93 @@ export default function App() {
         return;
       }
       activeRecordingId.current = null;
+      resetEndpointingMonitor();
       setRequestError('Jarvis could not start recording. Please try again.');
     }
   }
 
-  async function finalizeRecording(): Promise<FinalizedRecording | null> {
-    const requestId = activeRecordingId.current;
-    if (requestId === null) {
-      setRequestError('Jarvis could not identify the recording. Please try again.');
+  async function finalizeRecording(
+    requestId: number,
+  ): Promise<FinalizedRecording | null> {
+    if (activeRecordingId.current !== requestId) {
       return null;
     }
 
+    // Meter observations become stale immediately, before the async stop begins.
+    activeRecordingId.current = null;
+    resetEndpointingMonitor();
+
     try {
-      await audioRecorder.stop();
-      const recordingUri = audioRecorder.uri;
+      const result = await finalizeRecordingResource({
+        requestId,
+        stopRecording: stopRecorderAndGetUri,
+        verifyRecording: verifyRecordingResource,
+        isCurrent: (candidateRequestId) =>
+          activeRequestId.current === candidateRequestId,
+        discardRecording,
+      });
 
-      if (activeRequestId.current !== requestId) {
-        if (recordingUri) {
-          discardRecording(recordingUri);
-        }
-        return null;
+      if (result.status === 'ready') {
+        return result.recording;
       }
 
-      if (!recordingUri) {
-        setRequestError('Jarvis could not save the recording. Please try again.');
-        return null;
+      if (result.status === 'missing' || result.status === 'invalid') {
+        setRequestError(
+          'Jarvis could not save a valid recording. Listening has resumed.',
+        );
       }
 
-      activeRecordingId.current = null;
-      return { requestId, uri: recordingUri };
+      return null;
     } catch {
       if (activeRequestId.current !== requestId) {
         return null;
       }
-      activeRecordingId.current = null;
-      setRequestError('Jarvis could not finish recording. Please try again.');
+      setRequestError(
+        'Jarvis could not finish recording. Listening has resumed.',
+      );
       return null;
     }
   }
 
-  async function handleVoiceMicrophonePress() {
-    if (!recorderState.isRecording) {
-      await handleStartRecording();
+  function requestVoiceRecordingFinalization(recordingId: number) {
+    if (
+      finalizingRecordingId.current !== null ||
+      activeRecordingId.current !== recordingId ||
+      activeRequestId.current !== recordingId
+    ) {
       return;
     }
 
-    // Wait for Expo to finish writing the audio file locally
-    const recording = await finalizeRecording();
+    // Claim synchronously so repeated END_UTTERANCE readings or a manual press
+    // cannot launch a second stop for the same recording.
+    finalizingRecordingId.current = recordingId;
+    void finalizeAndProcessVoiceRecording(recordingId);
+  }
+
+  async function finalizeAndProcessVoiceRecording(recordingId: number) {
+    const recording = await finalizeRecording(recordingId);
+
+    if (finalizingRecordingId.current === recordingId) {
+      finalizingRecordingId.current = null;
+    }
 
     if (!recording) {
+      // A current finalization failure recovers in Listening with a fresh recorder.
+      // A Stop/newer request fails this check and therefore cannot resurrect work.
+      if (activeRequestId.current === recordingId) {
+        void handleStartRecording();
+      }
+      return;
+    }
+
+    await processFinalizedVoiceRecording(recording);
+  }
+
+  async function processFinalizedVoiceRecording(
+    recording: FinalizedRecording,
+  ) {
+    if (activeRequestId.current !== recording.requestId) {
+      discardRecording(recording.uri);
       return;
     }
 
@@ -332,6 +532,8 @@ export default function App() {
     setSessionState((currentState) =>
       transition(currentState, 'UTTERANCE_CAPTURED'),
     );
+
+    let shouldResumeListening = false;
 
     try {
       // Upload the local recording to our backend.
@@ -374,14 +576,37 @@ export default function App() {
       setSessionState((currentState) =>
         transition(currentState, 'VOICE_TURN_FAILED'),
       );
+      shouldResumeListening = true;
     } finally {
       // Only the still-current turn may clear the shared request state.
       if (activeRequestId.current === recording.requestId) {
         activeRequestController.current = null;
         pendingRecordingUri.current = null;
         setIsRequestPending(false);
+        if (shouldResumeListening) {
+          void handleStartRecording();
+        }
       }
     }
+  }
+
+  async function handleVoiceMicrophonePress() {
+    const recordingId = activeRecordingId.current;
+
+    if (recordingId === null) {
+      if (finalizingRecordingId.current === null) {
+        await handleStartRecording();
+      }
+      return;
+    }
+
+    // During the brief prepare window, the automatic start already owns this turn.
+    if (!recorderState.isRecording) {
+      return;
+    }
+
+    // Manual early completion remains available as a debugging fallback.
+    requestVoiceRecordingFinalization(recordingId);
   }
 
   async function requestReplyAndPlayback(

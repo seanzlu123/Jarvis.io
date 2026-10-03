@@ -31,45 +31,30 @@ export type EndpointingResult = {
   state: EndpointingState;
 };
 
-// Learning checkpoint: this function intentionally has no policy implementation yet.
-// It will receive one local speech/silence observation at a time and return Jarvis's
+export function createEndpointingState(): EndpointingState {
+  return {
+    hasSpeechStarted: false,
+    silenceStartedAtMs: null,
+  };
+}
+
+// Receives one local speech/silence observation at a time and returns Jarvis's
 // endpointing decision without knowing anything about Expo, STT, Gemini, or TTS.
 export function observeEndpointing(
   state: EndpointingState,
   observation: SpeechObservation,
-  _config: EndpointingConfig,
+  config: EndpointingConfig,
 ): EndpointingResult {
-  /*
-  *jarvis calls this function repeatedly while monitoring the microphone.
-
-  *'state' is Jarvis's memory from the previous microphone check.
-  *'observation' is what the microphone says right now:
-  *"I hear speech" or "I hear silence."
-
-  */
-
-
-  /*
-  Chapter 1: Nobody has started talking yet.
-
-  Silence at this point is normal. Do not create or end an utterance.
-
-  */
-  // Before speech begins, silence must never end a turn.
-  // Jarvis is simply armed and waiting for the user to start talking.
+  // Before speech begins, silence leaves Jarvis armed and waiting.
   if (!state.hasSpeechStarted) {
     if (!observation.isSpeech) {
       return {
         decision: 'WAITING_FOR_SPEECH',
-        state: {
-          hasSpeechStarted: false,
-          silenceStartedAtMs: null,
-        },
+        state: createEndpointingState(),
       };
     }
 
-    // User made their first sound. jarvis now knows a real utterance has begun.
-    // Next microphone observation will receive 'hasSpeechStarted: true'.
+    // The first speech observation starts a real utterance.
     return {
       decision: 'SPEECH_STARTED',
       state: {
@@ -79,63 +64,43 @@ export function observeEndpointing(
     };
   }
 
-
-   /*
-   * Chapter 2: the user has already started an utterance.
-   *
-   * If we hear speech now, user is either still talking or resumed after a short pause. 
-   * after a short pause. Either way, keep this same utterance alive.
-   */
+  // Speech continues the utterance and clears any in-progress silence window.
   if (observation.isSpeech) {
     return {
       decision: 'CONTINUE_UTTERANCE',
       state: {
         hasSpeechStarted: true,
-        silenceStartedAtMs: null, //Any earlier silence does not matter anymore, 
-        //since user resumed speaking so there is no end-of-turn pause. 
-      }
-    }
-  }
-  /*
-   * Chapter 3: Speech has started, but jarvis now hears silence.
-   *
-   * Jarvis should not end the recording immediately. people naturally pause
-   * between words and while thinking, so first we remember when the silence began.
-   */
-
-  //We heard silence after the user had already started talking.
-  if (state.silenceStartedAtMs === null){
-    return {
-      //This is only the first quient moment. Keep recording in case the user resumes.
-      decision: 'CONTINUE_UTTERANCE',
-      state: {
-        hasSpeechStarted: true,
-        silenceStartedAtMs: observation.observedAtMs
+        silenceStartedAtMs: null,
       },
     };
   }
 
-  //Silence was already happening on an earlier observation.
-  //Work out how long the user has been quiet.
-  const silenceDurationMS = observation.observedAtMs - state.silenceStartedAtMs;
-
-  //A short pause is still part of the same sentence or utterance.
-  if (silenceDurationMS < _config.endOfTurnSilenceMs){
+  // The first silence after speech starts the end-of-turn timer.
+  if (state.silenceStartedAtMs === null) {
     return {
-      //Keep the silence start time so the next observation can measure
-      //the total length of this same pause.
       decision: 'CONTINUE_UTTERANCE',
-      state,
-    }
+      state: {
+        hasSpeechStarted: true,
+        silenceStartedAtMs: observation.observedAtMs,
+      },
+    };
   }
 
+  const silenceDurationMs =
+    observation.observedAtMs - state.silenceStartedAtMs;
 
-  //The pause lasted long enough. Treat this utterance as complete.
-  //
-  //Later, App.tsx will see END_UTTERANCE, stop the recorder, 
-  //and send the finished audio to the existing /stt endpoint.
+  // A short pause remains part of the current utterance.
+  if (silenceDurationMs < config.endOfTurnSilenceMs) {
+    return {
+      decision: 'CONTINUE_UTTERANCE',
+      state,
+    };
+  }
+
+  // The pause crossed the configured threshold. This is only a policy decision;
+  // recorder finalization remains the caller's responsibility.
   return {
     decision: 'END_UTTERANCE',
     state,
-  }
+  };
 }

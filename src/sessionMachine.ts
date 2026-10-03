@@ -19,7 +19,7 @@ export function transition(
   state: SessionState,
   event: SessionEvent,
 ): SessionState {
-  // A microphone permission-approved voice session is armed, not recording.
+  // A microphone permission-approved voice session enters the listening loop.
   if (state === 'Idle' && event === 'VOICE_SESSION_STARTED') {
     return 'Listening';
   }
