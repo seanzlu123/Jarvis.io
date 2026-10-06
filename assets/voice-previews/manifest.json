@@ -1,0 +1,52 @@
+{
+  "nova": {
+    "provider": "elevenlabs",
+    "voiceId": "kdmDKE6EkgrWrrykO9Qt",
+    "modelId": "eleven_flash_v2_5",
+    "text": "Hey. I'm Nova. I'll keep things natural, clear, and easy. Just ask whenever you need me.",
+    "file": "nova.mp3",
+    "format": "mp3_44100_128",
+    "bytes": 94084,
+    "sha256": "f4d3555f88a923f196e1ff0eefa255a749caf2a540b3fc58b99f88aefcb3a7fe"
+  },
+  "atlas": {
+    "provider": "elevenlabs",
+    "voiceId": "HDA9tsk27wYi3uq0fPcK",
+    "modelId": "eleven_flash_v2_5",
+    "text": "Atlas online. Give me the objective, and I'll help you work through it.",
+    "file": "atlas.mp3",
+    "format": "mp3_44100_128",
+    "bytes": 73186,
+    "sha256": "1bacdd9d230b2a645d4eedaed4e809a8a2226a9b85d4735205c2270e42cd623d"
+  },
+  "lyra": {
+    "provider": "elevenlabs",
+    "voiceId": "OYTbf65OHHFELVut7v2H",
+    "modelId": "eleven_flash_v2_5",
+    "text": "Hi, I'm Lyra. Whether you're planning your day or just need an answer, I'm here.",
+    "file": "lyra.mp3",
+    "format": "mp3_44100_128",
+    "bytes": 84471,
+    "sha256": "6ccddd05798590152fb09d859eb43ba40d8ede19d750c9fff4d741c952860b73"
+  },
+  "echo": {
+    "provider": "elevenlabs",
+    "voiceId": "L0Dsvb3SLTyegXwtm47J",
+    "modelId": "eleven_flash_v2_5",
+    "text": "Echo ready. Clear answers, minimal noise. What are we working on?",
+    "file": "echo.mp3",
+    "format": "mp3_44100_128",
+    "bytes": 65663,
+    "sha256": "0ed0e7c05473a923b73b18b691d065f7838cd01cf47d9931c65b042847890826"
+  },
+  "orion": {
+    "provider": "elevenlabs",
+    "voiceId": "g6xIsTj2HwM6VR4iXFCw",
+    "modelId": "eleven_flash_v2_5",
+    "text": "I'm Orion. Tell me what's on your mind, and we'll figure out where to go from here.",
+    "file": "orion.mp3",
+    "format": "mp3_44100_128",
+    "bytes": 61902,
+    "sha256": "8abb8032b9b86e730d5298848b33a743e58ed7ddf81601255c6e7ede3eb2b3e7"
+  }
+}

@@ -1,11 +1,13 @@
 from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from dotenv import load_dotenv
 from google import genai
 
 from tts import TTSConfigurationError, TTSSynthesisError, synthesize_speech
 from stt import STTConfigurationError, STTTranscriptionError, transcribe_speech
+from voice_personas import VoicePersonaId
+from response_policy import ChatMode, response_options
 
 #Load environment variables from .env file
 load_dotenv()
@@ -35,10 +37,14 @@ def health():
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
+    # Older clients remain text-mode. Only validated modality selects policy.
+    mode: ChatMode = "text"
 
 
 class TTSRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=5000)
+    persona_id: VoicePersonaId | None = None
 
 
 @app.post("/chat")
@@ -48,6 +54,7 @@ def chat(request: ChatRequest):
         interaction = gemini_client.interactions.create(
             model = "gemini-3.8-flash",
             input=request.message,
+            **response_options(request.mode),
         )
 
         #Reject an unexpected successful response that contains no readable text.
@@ -73,7 +80,7 @@ def chat(request: ChatRequest):
 def tts(request: TTSRequest):
     """Synthesize a completed Jarvis reply and return playable MP3 bytes."""
     try:
-        audio = synthesize_speech(request.text)
+        audio = synthesize_speech(request.text, request.persona_id)
         return Response(content=audio, media_type="audio/mpeg")
     except TTSConfigurationError:
         raise HTTPException(

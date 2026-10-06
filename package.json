@@ -4,7 +4,9 @@
   "main": "index.ts",
   "dependencies": {
     "@expo/metro-runtime": "~57.0.15",
+    "@react-native-async-storage/async-storage": "2.2.0",
     "expo": "~57.0.22",
+    "expo-asset": "~57.0.18",
     "expo-audio": "~57.0.5",
     "expo-file-system": "~57.0.7",
     "expo-linear-gradient": "~57.0.2",
@@ -16,6 +18,7 @@
     "react-native-web": "^0.21.2"
   },
   "devDependencies": {
+    "@playwright/test": "^1.63.0",
     "@types/react": "~19.2.2",
     "typescript": "~6.0.3",
     "vitest": "^5.0.0"
@@ -23,6 +26,7 @@
   "scripts": {
     "start": "expo start",
     "test": "vitest run",
+    "test:voice-lab": "node scripts/check-voice-lab.cjs",
     "android": "expo start --android",
     "ios": "expo start --ios",
     "web": "expo start --web"

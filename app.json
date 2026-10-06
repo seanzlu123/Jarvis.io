@@ -29,7 +29,8 @@
           "microphonePermission": "Allow Jarvis.io to access your microphone.",
           "recordAudioAndroid": true
         }
-      ]
+      ],
+      "expo-asset"
     ]
   }
 }

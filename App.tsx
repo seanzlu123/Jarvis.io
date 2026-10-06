@@ -9,7 +9,6 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { StatusBar } from 'expo-status-bar';
 import {
   AudioModule,
   createAudioPlayer,
@@ -40,8 +39,12 @@ import {
   finalizeRecordingResource,
   type FinalizedRecording,
 } from './src/voiceRecordingLifecycle';
-import { AmbientParticles } from './src/components/AmbientParticles';
-import { JarvisOrb } from './src/components/JarvisOrb';
+import { JarvisBackground } from './src/components/JarvisBackground';
+import { VoicePlanet } from './src/components/VoicePlanet';
+import { getVoicePersona } from './src/voicePersonas';
+import { useReducedMotion } from './src/useReducedMotion';
+import { VoiceLabScreen } from './src/screens/VoiceLabScreen';
+import { useVoicePreference } from './src/useVoicePreference';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 const AUDIO_METER_POLL_INTERVAL_MS = 100;
@@ -130,6 +133,11 @@ async function saveAudioForPlayback(
 
 export default function App() {
   const { width: viewportWidth } = useWindowDimensions();
+  const [screen, setScreen] = useState<'jarvis' | 'voiceLab'>('jarvis');
+  const voicePreference = useVoicePreference();
+  const reducedMotion = useReducedMotion();
+  const activePersona = getVoicePersona(voicePreference.activeId);
+  const homePlanetSize = Math.min(viewportWidth - 16, 424);
   const [sessionState, setSessionState] = useState<SessionState>('Idle');
   const [message, setMessage] = useState('');
   const [jarvisResponse, setJarvisResponse] = useState('');
@@ -739,11 +747,14 @@ export default function App() {
     controller: AbortController,
     turnKind: TurnKind,
   ) {
+    // Snapshot the saved persona for this turn, including callbacks created
+    // before preferences finished loading. Both typed and voice replies use it.
+    const personaId = voicePreference.activeIdRef.current;
     // Both typed messages and STT transcripts use this one Gemini request path.
     const chatResponse = await fetch(`${BACKEND_URL}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text }),
+      body: JSON.stringify({ message: text, mode: turnKind === 'voice' ? 'voice' : 'text' }),
       signal: controller.signal,
     });
 
@@ -766,7 +777,7 @@ export default function App() {
     const ttsResponse = await fetch(`${BACKEND_URL}/tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: chatData.response }),
+      body: JSON.stringify({ text: chatData.response, persona_id: personaId }),
       signal: controller.signal,
     });
 
@@ -827,6 +838,7 @@ export default function App() {
   // The source of truth stays unchanged. This wrapper only maps the single
   // reference-style waveform control to the existing controls users already had.
   function handleComposerAction() {
+    if (!voicePreference.ready) return;
     if (composerShowsStop) {
       handleStop();
       return;
@@ -855,14 +867,26 @@ export default function App() {
         ? 'Send message'
         : 'Start voice session';
 
+  function openVoiceLab() {
+    // Use the established Stop boundary before previews can take audio focus.
+    // This also invalidates a microphone permission request still in flight.
+    handleStop();
+    setScreen('voiceLab');
+  }
+
+  if (screen === 'voiceLab') {
+    return (
+      <VoiceLabScreen
+        activeId={voicePreference.activeId}
+        storageError={voicePreference.storageError}
+        onSave={voicePreference.save}
+        onBack={() => setScreen('jarvis')}
+      />
+    );
+  }
+
   return (
-    <LinearGradient
-      colors={['#000000', '#010103', '#010308', '#02070d']}
-      locations={[0, 0.46, 0.78, 1]}
-      style={styles.appBackground}
-    >
-      <StatusBar style="light" />
-      <AmbientParticles state={sessionState} />
+    <JarvisBackground state={sessionState}>
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
@@ -874,8 +898,36 @@ export default function App() {
             { width: Math.min(viewportWidth, 480) },
           ]}
         >
-          <View style={styles.hero}>
-            <JarvisOrb hasError={requestError !== ''} state={sessionState} />
+          <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open Voice Lab"
+              accessibilityHint="Choose Jarvis's voice. Ends any active session before opening."
+              disabled={!voicePreference.ready}
+              onPress={openVoiceLab}
+              testID="home-voice-button"
+              style={({ pressed }) => [styles.voiceButton, { top: Platform.OS === 'web' ? 24 : 58 }, pressed && { opacity: 0.65 }]}
+            >
+              <View pointerEvents="none" style={styles.voiceButtonIcon}>
+                {[8, 15, 22, 15, 8].map((height, i) => <View key={i} style={[styles.voiceButtonBar, { height }]} />)}
+              </View>
+            </Pressable>
+          <View style={[styles.hero, { marginTop: Platform.OS === 'web' ? 64 : 98 }]}>
+            <View
+              pointerEvents="none"
+              accessibilityRole="image"
+              accessibilityLabel={`${activePersona.displayName} voice planet, ${sessionState}`}
+              testID="home-active-planet"
+              style={{ width: homePlanetSize, height: homePlanetSize }}
+            >
+              {voicePreference.ready && <VoicePlanet
+                key={activePersona.id}
+                persona={activePersona}
+                size={homePlanetSize}
+                state={sessionState}
+                hasError={requestError !== ''}
+                reducedMotion={reducedMotion}
+              />}
+            </View>
             <Text style={styles.greeting}>{heroCopy.greeting}</Text>
             <Text style={styles.headline}>{heroCopy.headline}</Text>
             {heroCopy.status ? (
@@ -932,7 +984,7 @@ export default function App() {
                 editable={!isRequestPending}
                 onChangeText={setMessage}
                 onSubmitEditing={() => {
-                  if (sessionState === 'Idle' && hasTypedMessage) {
+                  if (voicePreference.ready && sessionState === 'Idle' && hasTypedMessage) {
                     void handleSendMessage();
                   }
                 }}
@@ -944,7 +996,7 @@ export default function App() {
               />
               <Pressable
                 accessibilityLabel={composerActionLabel}
-                disabled={isRequestPending && !composerShowsStop}
+                disabled={!voicePreference.ready || (isRequestPending && !composerShowsStop)}
                 onPress={handleComposerAction}
                 style={({ pressed }) => [
                   styles.composerAction,
@@ -970,14 +1022,11 @@ export default function App() {
           </View>
         </View>
       </ScrollView>
-    </LinearGradient>
+    </JarvisBackground>
   );
 }
 
 const styles = StyleSheet.create({
-  appBackground: {
-    flex: 1,
-  },
   scrollContent: {
     alignItems: 'center',
     flexGrow: 1,
@@ -991,8 +1040,22 @@ const styles = StyleSheet.create({
   },
   hero: {
     alignItems: 'center',
-    marginTop: 28,
   },
+  voiceButton: {
+    position: 'absolute',
+    right: 24,
+    zIndex: 1,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(147, 177, 201, 0.18)',
+    backgroundColor: 'rgba(11, 20, 29, 0.65)',
+  },
+  voiceButtonIcon: { flexDirection: 'row', gap: 3, alignItems: 'center', height: 22 },
+  voiceButtonBar: { width: 2, borderRadius: 1, backgroundColor: '#B5C7D6' },
   greeting: {
     color: '#c9ccd2',
     fontSize: 20,

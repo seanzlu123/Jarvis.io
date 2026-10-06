@@ -14,10 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastapi.testclient import TestClient
 import httpx
+import pytest
 
 import main
 import stt
 import tts
+from voice_personas import VOICE_IDS
 
 
 # TestClient lets us call FastAPI routes in Python without starting Uvicorn.
@@ -145,6 +147,45 @@ def test_tts_reports_missing_configuration(monkeypatch):
     assert response.json() == {
         "detail": "Jarvis speech is not configured on this server.",
     }
+
+
+@pytest.mark.parametrize("persona_id,voice_id", [
+    ("nova", "kdmDKE6EkgrWrrykO9Qt"),
+    ("atlas", "HDA9tsk27wYi3uq0fPcK"),
+    ("lyra", "OYTbf65OHHFELVut7v2H"),
+    ("echo", "L0Dsvb3SLTyegXwtm47J"),
+    ("orion", "g6xIsTj2HwM6VR4iXFCw"),
+])
+def test_tts_maps_curated_personas(monkeypatch, persona_id, voice_id):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-key")
+    monkeypatch.delenv("ELEVENLABS_VOICE_ID", raising=False)
+    fake_response = Mock(content=b"ID3mocked-mp3")
+    mock_post = Mock(return_value=fake_response)
+    monkeypatch.setattr(tts.httpx, "post", mock_post)
+
+    response = client.post("/tts", json={"text": "A selected voice.", "persona_id": persona_id})
+
+    assert response.status_code == 200
+    assert response.content == b"ID3mocked-mp3"
+    assert mock_post.call_args.args[0] == f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+    assert VOICE_IDS[persona_id] == voice_id
+
+
+@pytest.mark.parametrize("extra", [
+    {"persona_id": "unknown"},
+    {"persona_id": "kdmDKE6EkgrWrrykO9Qt"},
+    {"persona_id": "../escape"},
+    {"voice_id": "arbitrary-provider-id"},
+    {"voiceId": "arbitrary-provider-id"},
+])
+def test_tts_rejects_unapproved_voice_input(monkeypatch, extra):
+    synthesize = Mock()
+    monkeypatch.setattr(main, "synthesize_speech", synthesize)
+
+    response = client.post("/tts", json={"text": "Hello", **extra})
+
+    assert response.status_code == 422
+    synthesize.assert_not_called()
 
 
 def test_tts_hides_provider_errors(monkeypatch):

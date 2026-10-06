@@ -1,0 +1,57 @@
+[
+  {
+    "id": "nova",
+    "displayName": "Nova",
+    "description": "Balanced · Natural · Conversational",
+    "elevenLabsVoiceId": "kdmDKE6EkgrWrrykO9Qt",
+    "previewText": "Hey. I'm Nova. I'll keep things natural, clear, and easy. Just ask whenever you need me.",
+    "color": "#37CFFF",
+    "highlight": "#D4F7FF",
+    "shadow": "#073A91",
+    "ring": false
+  },
+  {
+    "id": "atlas",
+    "displayName": "Atlas",
+    "description": "Deep · Confident · Composed",
+    "elevenLabsVoiceId": "HDA9tsk27wYi3uq0fPcK",
+    "previewText": "Atlas online. Give me the objective, and I'll help you work through it.",
+    "color": "#F5BA70",
+    "highlight": "#FFF0CF",
+    "shadow": "#6B3618",
+    "ring": true
+  },
+  {
+    "id": "lyra",
+    "displayName": "Lyra",
+    "description": "Warm · Friendly · Elegant",
+    "elevenLabsVoiceId": "OYTbf65OHHFELVut7v2H",
+    "previewText": "Hi, I'm Lyra. Whether you're planning your day or just need an answer, I'm here.",
+    "color": "#AA88FF",
+    "highlight": "#F0E4FF",
+    "shadow": "#391B80",
+    "ring": false
+  },
+  {
+    "id": "echo",
+    "displayName": "Echo",
+    "description": "Crisp · Minimal · Technical",
+    "elevenLabsVoiceId": "L0Dsvb3SLTyegXwtm47J",
+    "previewText": "Echo ready. Clear answers, minimal noise. What are we working on?",
+    "color": "#46E2CE",
+    "highlight": "#D5FFF6",
+    "shadow": "#085753",
+    "ring": false
+  },
+  {
+    "id": "orion",
+    "displayName": "Orion",
+    "description": "Bold · Premium · Cinematic",
+    "elevenLabsVoiceId": "g6xIsTj2HwM6VR4iXFCw",
+    "previewText": "I'm Orion. Tell me what's on your mind, and we'll figure out where to go from here.",
+    "color": "#9CBEFF",
+    "highlight": "#F3F8FF",
+    "shadow": "#243D81",
+    "ring": true
+  }
+]

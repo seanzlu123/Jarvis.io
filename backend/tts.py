@@ -3,6 +3,7 @@
 import os
 
 import httpx
+from voice_personas import VoicePersonaId, voice_id_for_persona
 
 
 class TTSConfigurationError(Exception):
@@ -13,10 +14,16 @@ class TTSSynthesisError(Exception):
     """Raised when the TTS provider cannot return usable audio."""
 
 
-def synthesize_speech(text: str) -> bytes:
+def synthesize_speech(text: str, persona_id: VoicePersonaId | None = None) -> bytes:
     """Return MP3 bytes for text without exposing ElevenLabs details to callers."""
     api_key = os.getenv("ELEVENLABS_API_KEY")
-    voice_id = os.getenv("ELEVENLABS_VOICE_ID")
+    # Older text-only clients keep their configured default. Voice Lab clients
+    # always send a validated persona, resolved through the shared allowlist.
+    voice_id = (
+        voice_id_for_persona(persona_id)
+        if persona_id is not None
+        else os.getenv("ELEVENLABS_VOICE_ID")
+    )
 
     if not api_key or not voice_id:
         raise TTSConfigurationError("ElevenLabs API key or voice ID is missing.")
