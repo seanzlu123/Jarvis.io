@@ -23,11 +23,14 @@ import { File, Paths } from 'expo-file-system';
 import { LinearGradient } from 'expo-linear-gradient';
 
 import { classifyAudioMeterReading } from './src/audioMetering';
+import { runBargeInControl } from './src/bargeInControl';
 import { transition, type SessionState } from './src/sessionMachine';
 import {
   createEndpointingState,
+  createSpeechStartedEndpointingState,
   observeEndpointing,
 } from './src/endpointing';
+import type { SpeakerVerificationResult } from './src/speakerVerification';
 import {
   discardRecording,
   transcribeRecording,
@@ -176,34 +179,64 @@ export default function App() {
   function disposeActivePlayback() {
     const player = activePlayer.current;
     activePlayer.current = null;
-    player?.removeAllListeners('playbackStatusUpdate');
-    player?.pause();
-    player?.remove();
-    activeAudioCleanup.current?.();
+    try {
+      player?.removeAllListeners('playbackStatusUpdate');
+      player?.pause();
+      player?.remove();
+    } catch {
+      // Request IDs already make any surviving playback callback harmless.
+    }
+    try {
+      activeAudioCleanup.current?.();
+    } catch {
+      // Playback cache cleanup is best effort.
+    }
     activeAudioCleanup.current = null;
   }
 
-  function finishPlayback(requestId: number, turnKind: TurnKind) {
+  async function finishPlayback(requestId: number, turnKind: TurnKind) {
     // An old/cancelled player must not change the current session.
     if (activeRequestId.current !== requestId) {
       return;
     }
 
-    // Typed replies end the interaction; voice replies return to armed Listening.
-    const completionEvent =
-      turnKind === 'voice'
-        ? 'VOICE_RESPONSE_FINISHED'
-        : 'SPEAKING_FINISHED';
+    if (turnKind === 'typed') {
+      disposeActivePlayback();
+      setSessionState((currentState) =>
+        transition(currentState, 'SPEAKING_FINISHED'),
+      );
+      return;
+    }
 
+    // Advance the voice turn before async recorder cleanup so queued callbacks
+    // from the completed player are stale immediately.
+    const nextRequestId = requestId + 1;
+    activeRequestId.current = nextRequestId;
+    const shouldDiscardSpeakingCapture =
+      activeRecordingId.current === requestId ||
+      recorderStopPromise.current !== null ||
+      audioRecorder.getStatus().isRecording;
+    activeRecordingId.current = null;
+    finalizingRecordingId.current = null;
+    resetEndpointingMonitor();
     disposeActivePlayback();
-    // The state machine owns the next phase decision.
     setSessionState((currentState) =>
-      transition(currentState, completionEvent),
+      transition(currentState, 'VOICE_RESPONSE_FINISHED'),
     );
 
-    if (turnKind === 'voice') {
-      // A completed voice response immediately arms the next automatic turn.
-      void handleStartRecording();
+    if (shouldDiscardSpeakingCapture) {
+      try {
+        const uri = await stopRecorderAndGetUri();
+        if (uri) {
+          discardRecording(uri);
+        }
+      } catch {
+        // A fresh recorder prepare below is the recovery attempt.
+      }
+    }
+
+    if (activeRequestId.current === nextRequestId) {
+      await startRecordingForRequest(nextRequestId, true);
     }
   }
 
@@ -244,9 +277,9 @@ export default function App() {
     const recordingId = activeRecordingId.current;
     const rawMeterDb = recorderState.metering;
 
-    // Meter callbacks from stopped, replaced, or non-listening recordings are stale.
+    // Meter callbacks from stopped or replaced recordings are stale.
     if (
-      sessionState !== 'Listening' ||
+      (sessionState !== 'Listening' && sessionState !== 'Speaking') ||
       !recorderState.isRecording ||
       recordingId === null ||
       activeRequestId.current !== recordingId ||
@@ -263,6 +296,16 @@ export default function App() {
     // Recorder duration is monotonic within one recording and gives the policy
     // a stable clock without creating a second timer.
     const observedAtMs = recorderState.durationMillis;
+
+    if (sessionState === 'Speaking') {
+      // Speaking-time capture remains active for the future two-stage path:
+      // activity detection first, then verification using the recorded audio.
+      // Neither this meter reading nor endpointing establishes speaker identity.
+      // A real verifier should pass its result and this recordingId to
+      // handleVerifiedBargeIn; no activity reading calls it directly.
+      return;
+    }
+
     const endpointingResult = observeEndpointing(
       endpointingState.current,
       {
@@ -303,9 +346,8 @@ export default function App() {
       }
 
       if (status.error) {
-        disposeActivePlayback();
+        handleStop();
         setRequestError('Jarvis could not play the speech audio. Please try again.');
-        setSessionState((currentState) => transition(currentState, 'STOP'));
         return;
       }
 
@@ -314,14 +356,56 @@ export default function App() {
         setSessionState((currentState) =>
           transition(currentState, 'PLAYBACK_STARTED'),
         );
+        if (turnKind === 'voice') {
+          void startSpeakingCapture(requestId);
+        }
       }
 
       if (status.didJustFinish) {
-        finishPlayback(requestId, turnKind);
+        void finishPlayback(requestId, turnKind);
       }
     });
 
     player.play();
+  }
+
+  function handleVerifiedBargeIn(
+    speakingRequestId: number,
+    verificationResult: SpeakerVerificationResult,
+  ) {
+    runBargeInControl({
+      speakingRequestId,
+      verificationResult,
+      dependencies: {
+        getActiveRequestId: () => activeRequestId.current,
+        setActiveRequestId: (requestId) => {
+          activeRequestId.current = requestId;
+        },
+        abortActiveRequest: () => {
+          activeRequestController.current?.abort();
+          activeRequestController.current = null;
+          setIsRequestPending(false);
+        },
+        disposeActivePlayback,
+        prepareEndpointingForVerifiedSpeech: () => {
+          finalizingRecordingId.current = null;
+          endpointingState.current = createSpeechStartedEndpointingState();
+        },
+        getActiveRecordingId: () => activeRecordingId.current,
+        isRecorderRecording: () => audioRecorder.getStatus().isRecording,
+        setActiveRecordingId: (requestId) => {
+          activeRecordingId.current = requestId;
+        },
+        startRecordingForRequest: (requestId) => {
+          void startRecordingForRequest(requestId, true);
+        },
+        transitionToListening: () => {
+          setSessionState((currentState) =>
+            transition(currentState, 'BARGE_IN_STARTED'),
+          );
+        },
+      },
+    });
   }
 
   // Stop cancels an in-flight request and immediately releases active audio.
@@ -391,16 +475,18 @@ export default function App() {
     }
   }
 
-  async function handleStartRecording() {
+  async function startRecordingForRequest(
+    requestId: number,
+    surfaceFailure: boolean,
+  ) {
     if (
+      activeRequestId.current !== requestId ||
       activeRecordingId.current !== null ||
       finalizingRecordingId.current !== null
     ) {
-      return;
+      return false;
     }
 
-    const requestId = activeRequestId.current + 1;
-    activeRequestId.current = requestId;
     activeRecordingId.current = requestId;
     resetEndpointingMonitor();
 
@@ -413,22 +499,60 @@ export default function App() {
           // A fresh prepare below is the authoritative recovery attempt.
         }
       }
-      if (activeRequestId.current !== requestId) {
-        return;
+      if (
+        activeRequestId.current !== requestId ||
+        activeRecordingId.current !== requestId
+      ) {
+        return false;
       }
 
       await audioRecorder.prepareToRecordAsync();
-      if (activeRequestId.current !== requestId) {
-        return;
+      if (
+        activeRequestId.current !== requestId ||
+        activeRecordingId.current !== requestId
+      ) {
+        return false;
       }
       audioRecorder.record();
+      return true;
     } catch {
       if (activeRequestId.current !== requestId) {
-        return;
+        return false;
       }
-      activeRecordingId.current = null;
+      if (activeRecordingId.current === requestId) {
+        activeRecordingId.current = null;
+      }
       resetEndpointingMonitor();
-      setRequestError('Jarvis could not start recording. Please try again.');
+      if (surfaceFailure) {
+        setRequestError('Jarvis could not start recording. Please try again.');
+      }
+      return false;
+    }
+  }
+
+  async function handleStartRecording() {
+    if (
+      activeRecordingId.current !== null ||
+      finalizingRecordingId.current !== null
+    ) {
+      return false;
+    }
+
+    const requestId = activeRequestId.current + 1;
+    activeRequestId.current = requestId;
+    return startRecordingForRequest(requestId, true);
+  }
+
+  async function startSpeakingCapture(requestId: number) {
+    if (activeRequestId.current !== requestId) {
+      return;
+    }
+
+    const started = await startRecordingForRequest(requestId, false);
+    if (!started && activeRequestId.current === requestId) {
+      console.warn(
+        '[speaking-capture] Microphone capture is unavailable during playback.',
+      );
     }
   }
 

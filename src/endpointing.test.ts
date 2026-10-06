@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createEndpointingState,
+  createSpeechStartedEndpointingState,
   observeEndpointing,
   type EndpointingState,
   type SpeechObservation,
@@ -132,5 +133,25 @@ describe('observeEndpointing', () => {
       decision: 'WAITING_FOR_SPEECH',
       state: createEndpointingState(),
     });
+  });
+
+  it('continues endpointing after verified speech is adopted during playback', () => {
+    const adoptedState = createSpeechStartedEndpointingState();
+    const silenceStarted = observeEndpointing(
+      adoptedState,
+      { isSpeech: false, observedAtMs: 2_000 },
+      config,
+    );
+    const ended = observeEndpointing(
+      silenceStarted.state,
+      { isSpeech: false, observedAtMs: 3_200 },
+      config,
+    );
+
+    expect(silenceStarted).toEqual({
+      decision: 'CONTINUE_UTTERANCE',
+      state: { hasSpeechStarted: true, silenceStartedAtMs: 2_000 },
+    });
+    expect(ended.decision).toBe('END_UTTERANCE');
   });
 });

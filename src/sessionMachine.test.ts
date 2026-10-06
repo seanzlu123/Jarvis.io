@@ -43,6 +43,27 @@ describe('transition', () => {
     expect(transition('Speaking', 'BARGE_IN_STARTED')).toBe('Listening');
   });
 
+  it('returns to Idle when Stop follows a confirmed barge-in', () => {
+    const listening = transition('Speaking', 'BARGE_IN_STARTED');
+
+    expect(transition(listening, 'STOP')).toBe('Idle');
+  });
+
+  it('preserves the normal automatic voice loop', () => {
+    const listening = transition('Idle', 'VOICE_SESSION_STARTED');
+    const processing = transition(listening, 'UTTERANCE_CAPTURED');
+    const speaking = transition(processing, 'PLAYBACK_STARTED');
+
+    expect(transition(speaking, 'VOICE_RESPONSE_FINISHED')).toBe('Listening');
+  });
+
+  it('preserves the typed chat flow', () => {
+    const processing = transition('Idle', 'TEXT_SUBMITTED');
+    const speaking = transition(processing, 'PLAYBACK_STARTED');
+
+    expect(transition(speaking, 'SPEAKING_FINISHED')).toBe('Idle');
+  });
+
   it.each(['Idle', 'Listening', 'Processing', 'Speaking'] as const)(
     'returns to Idle when Stop is received from %s',
     (state) => {

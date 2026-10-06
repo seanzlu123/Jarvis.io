@@ -38,6 +38,16 @@ export function createEndpointingState(): EndpointingState {
   };
 }
 
+// Speaker verification happens after speech has already started. This state
+// lets an adopted Speaking-time recording continue through the existing
+// silence/endpointing policy without waiting for a second speech onset.
+export function createSpeechStartedEndpointingState(): EndpointingState {
+  return {
+    hasSpeechStarted: true,
+    silenceStartedAtMs: null,
+  };
+}
+
 // Receives one local speech/silence observation at a time and returns Jarvis's
 // endpointing decision without knowing anything about Expo, STT, Gemini, or TTS.
 export function observeEndpointing(
