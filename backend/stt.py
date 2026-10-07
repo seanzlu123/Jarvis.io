@@ -3,6 +3,7 @@
 import os
 
 import httpx
+from latency import provider_span
 
 
 class STTConfigurationError(Exception):
@@ -27,19 +28,20 @@ def transcribe_speech(
         raise STTTranscriptionError("The uploaded recording was empty.")
 
     try:
-        response = httpx.post(
-            "https://api.elevenlabs.io/v1/speech-to-text",
-            headers={"xi-api-key": api_key},
-            data={"model_id": "scribe_v2"},
-            files={
-                "file": (
-                    filename,
-                    audio,
-                    content_type or "application/octet-stream",
-                )
-            },
-            timeout=60.0,
-        )
+        with provider_span("stt"):
+            response = httpx.post(
+                "https://api.elevenlabs.io/v1/speech-to-text",
+                headers={"xi-api-key": api_key},
+                data={"model_id": "scribe_v2"},
+                files={
+                    "file": (
+                        filename,
+                        audio,
+                        content_type or "application/octet-stream",
+                    )
+                },
+                timeout=60.0,
+            )
         response.raise_for_status()
     except httpx.HTTPError as error:
         raise STTTranscriptionError("ElevenLabs request failed.") from error

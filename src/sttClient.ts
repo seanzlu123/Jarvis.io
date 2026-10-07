@@ -1,5 +1,6 @@
 import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
+import type { LatencyTrace } from './latencyTrace';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 
@@ -16,6 +17,7 @@ function hasTranscript(data: unknown): data is { transcript: string } {
 export async function transcribeRecording(
   recordingUri: string,
   signal: AbortSignal,
+  trace?: LatencyTrace,
 ): Promise<string> {
   let recording: Blob;
   let filename: string;
@@ -57,18 +59,25 @@ export async function transcribeRecording(
   formData.append('file', recording, filename);
 
   try {
+    trace?.stage('stt');
+    trace?.mark('stt_request_started');
     const response = await fetch(`${BACKEND_URL}/stt`, {
       method: 'POST',
+      headers: trace?.headers(),
       body: formData,
       signal,
     });
 
+    trace?.providerTiming('stt', response.headers);
     if (!response.ok) {
+      trace?.fail('http_error');
       throw new Error('Speech recognition request failed.');
     }
 
     const data: unknown = await response.json();
+    trace?.mark('stt_response_received');
     if (!hasTranscript(data)) {
+      trace?.fail('invalid_response');
       throw new Error('The backend returned an invalid transcript.');
     }
 

@@ -10,6 +10,8 @@ const path = require('node:path');
 const { chromium, expect } = require('@playwright/test');
 
 async function main() {
+  const latencyOnly = process.env.VOICE_LATENCY_ONLY === '1';
+  if (latencyOnly && !process.env.VOICE_LAB_URL) throw new Error('Latency-only checks require a development VOICE_LAB_URL.');
   const root = path.resolve(__dirname, '../dist');
   const output = await fs.mkdtemp(path.join(os.tmpdir(), 'jarvis-voice-lab-'));
   const server = http.createServer(async (request, response) => {
@@ -104,6 +106,13 @@ async function main() {
     const page = await context.newPage();
     const errors = [];
     const apiRequests = [];
+    const latencySummaries = [];
+    page.on('console', (message) => {
+      const prefix = '[jarvis:latency] ';
+      if (message.text().startsWith(prefix)) {
+        latencySummaries.push(JSON.parse(message.text().slice(prefix.length)));
+      }
+    });
     let chatGate = null;
     let failChatOnce = false;
     page.on('pageerror', (error) => errors.push(error.message));
@@ -119,8 +128,16 @@ async function main() {
       };
       if (request.method() === 'OPTIONS')
         return route.fulfill({ status: 200, headers });
+      const traceId = request.headers()['x-jarvis-trace-id'];
+      if (traceId) {
+        const stage = request.url().endsWith('/chat') ? 'llm' : request.url().endsWith('/stt') ? 'stt' : 'tts';
+        headers['x-jarvis-trace-id'] = traceId;
+        headers['server-timing'] = `${stage}_provider;dur=1.250`;
+        headers['access-control-expose-headers'] = 'X-Jarvis-Trace-Id, Server-Timing';
+      }
       apiRequests.push({
         url: request.url(),
+        traceId,
         body: request.headers()['content-type']?.includes('application/json')
           ? request.postDataJSON()
           : { multipart: true },
@@ -153,7 +170,9 @@ async function main() {
         });
       throw new Error(`Unexpected backend request: ${request.url()}`);
     });
-    const address = `http://127.0.0.1:${server.address().port}`;
+    // Set VOICE_LAB_URL to a running Expo development web URL to additionally
+    // validate development-only console summaries through the real App hooks.
+    const address = process.env.VOICE_LAB_URL || `http://127.0.0.1:${server.address().port}`;
     await page.goto(address);
     const openLab = page.getByRole('button', { name: 'Open Voice Lab' });
     const preview = page.getByRole('button', {
@@ -223,9 +242,10 @@ async function main() {
         'State changes must not reset the orbital phase',
       );
     };
-    await expect(openLab).toBeEnabled();
-    await expect(openLab).toHaveAttribute('data-testid', 'home-voice-button');
     const homePlanet = page.getByTestId('home-active-planet');
+    await expect(openLab).toBeEnabled();
+    if (!latencyOnly) {
+    await expect(openLab).toHaveAttribute('data-testid', 'home-voice-button');
     await expect(homePlanet).toHaveAttribute(
       'aria-label',
       'Nova voice planet, Idle',
@@ -569,6 +589,16 @@ async function main() {
       }),
     ).toBeVisible();
     await assertAlive('Error');
+    } else {
+      // Reuse the real app/microphone/provider fixtures without the long visual
+      // tour when collecting development-only latency regression evidence.
+      await openLab.click();
+      await page.getByRole('radio', { name: 'Orion', exact: true }).click();
+      await page.getByRole('button', { name: 'Use this voice' }).click();
+      await expect(homePlanet).toHaveAttribute('aria-label', 'Orion voice planet, Idle');
+    }
+    assert.equal(latencySummaries.length, 0, 'Typed turns must not create voice traces');
+    assert.ok(apiRequests.every((request) => !request.traceId));
 
     // Two fully automatic turns through the unchanged voice controller, using
     // synthetic mic input and mocked STT/chat/TTS responses (not native proof).
@@ -622,11 +652,62 @@ async function main() {
         page.getByLabel('Finish recording', { exact: true }),
       ).toBeVisible();
     }
+    const voiceRequests = apiRequests.filter((request) => request.traceId);
+    assert.equal(voiceRequests.length, 6, 'Each of two voice turns sends a trace to STT/chat/TTS');
+    for (let turn = 0; turn < 2; turn++) {
+      const requests = voiceRequests.slice(turn * 3, turn * 3 + 3);
+      assert.match(requests[0].traceId, /^jv-[a-f0-9]{32}$/);
+      assert.ok(requests.every((request) => request.traceId === requests[0].traceId));
+    }
+    assert.notEqual(voiceRequests[0].traceId, voiceRequests[3].traceId);
     await page.getByLabel('End voice session', { exact: true }).click();
     await expect(homePlanet).toHaveAttribute(
       'aria-label',
       'Orion voice planet, Idle',
     );
+    if (process.env.VOICE_LAB_URL) {
+      const completed = latencySummaries.filter((summary) => summary.status === 'completed');
+      assert.equal(completed.length, 2);
+      for (const [index, summary] of completed.entries()) {
+        assert.equal(summary.traceId, voiceRequests[index * 3].traceId);
+        assert.equal(summary.clock, 'performance');
+        assert.ok(summary.endpoint_delay_ms >= 1100, 'Speech end must precede the endpoint wait');
+        assert.ok(Math.abs(summary.ttfa_ms - summary.endpoint_delay_ms - summary.post_endpoint_ttfa_ms) < 0.2);
+        assert.ok(summary.events_ms.playback_started >= summary.events_ms.tts_audio_received);
+        assert.equal(summary.stt_provider_ms, 1.3);
+        assert.equal(summary.llm_provider_ms, 1.3);
+        assert.equal(summary.tts_provider_ms, 1.3);
+      }
+      assert.equal(latencySummaries.filter((summary) => summary.status === 'cancelled').length, 1);
+      console.log('[mocked-development-latency] ' + JSON.stringify(completed[0]));
+
+      // Exercise the actual voice error path and automatic Listening recovery.
+      failChatOnce = true;
+      await page.getByLabel('Start voice session', { exact: true }).click();
+      await expect(page.getByLabel('Finish recording', { exact: true })).toBeVisible();
+      await page.evaluate(() => window.__pulseMic());
+      await expect(page.getByText('Jarvis could not complete the voice request. Please try again.', { exact: true })).toBeVisible({ timeout: 15000 });
+      await expect(page.getByLabel('Finish recording', { exact: true })).toBeVisible();
+      const failed = latencySummaries.filter((summary) => summary.status === 'failed');
+      assert.equal(failed.length, 1);
+      assert.equal(failed[0].failedStage, 'llm');
+      assert.equal(failed[0].errorCategory, 'http_error');
+
+      // Stop while a mocked response is pending, then release the stale result.
+      let releaseCancelledChat;
+      chatGate = new Promise((resolve) => { releaseCancelledChat = resolve; });
+      const previousChats = apiRequests.filter((request) => request.url.endsWith('/chat')).length;
+      await page.evaluate(() => window.__pulseMic());
+      await expect.poll(() => apiRequests.filter((request) => request.url.endsWith('/chat')).length).toBe(previousChats + 1);
+      await page.getByLabel('Stop current session', { exact: true }).click();
+      releaseCancelledChat(); chatGate = null;
+      await page.waitForTimeout(1400);
+      await expect(homePlanet).toHaveAttribute('aria-label', 'Orion voice planet, Idle');
+      assert.equal(latencySummaries.filter((summary) => summary.status === 'completed').length, 2);
+      assert.equal(latencySummaries.filter((summary) => summary.status === 'cancelled').length, 2);
+      assert.ok(!JSON.stringify(latencySummaries).includes('Synthetic voice turn.'));
+      assert.ok(!JSON.stringify(latencySummaries).includes('A mocked Jarvis reply.'));
+    }
     await expect
       .poll(() =>
         page.evaluate(() =>
@@ -639,7 +720,7 @@ async function main() {
     await page.waitForTimeout(1400);
     assert.equal(
       sttCount(),
-      initialSTT + 2,
+      initialSTT + (process.env.VOICE_LAB_URL ? 4 : 2),
       'Stop must prevent stale voice work',
     );
     await expect(homePlanet).toHaveAttribute(
@@ -648,7 +729,9 @@ async function main() {
     );
     assert.deepEqual(errors, [], 'No browser runtime errors');
     console.log(
-      'PASS: repeating life after first cycle; Idle/Listening/Processing/Speaking/Error motion; continuous orbital phase/stable artwork; Speaking expansion; text/voice modality; five real previews and typed persona payloads; save/restore; reduced motion; two automatic synthetic-mic turns and Stop.',
+      latencyOnly
+        ? 'PASS: development latency summaries, trace headers/provider correlation, two automatic turns, failure recovery, Stop and stale response suppression; no content in telemetry.'
+        : 'PASS: repeating life after first cycle; Idle/Listening/Processing/Speaking/Error motion; continuous orbital phase/stable artwork; Speaking expansion; text/voice modality; five real previews and typed persona payloads; save/restore; reduced motion; two automatic synthetic-mic turns and Stop.',
     );
     console.log(`Screenshots: ${output}`);
   } finally {

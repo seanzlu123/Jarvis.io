@@ -8,6 +8,7 @@ from tts import TTSConfigurationError, TTSSynthesisError, synthesize_speech
 from stt import STTConfigurationError, STTTranscriptionError, transcribe_speech
 from voice_personas import VoicePersonaId
 from response_policy import ChatMode, response_options
+from latency import ProviderTimingMiddleware, provider_span
 
 #Load environment variables from .env file
 load_dotenv()
@@ -19,6 +20,7 @@ gemini_client = genai.Client()
 
 # Create the Jarvis backend application object.
 app = FastAPI()
+app.add_middleware(ProviderTimingMiddleware)
 
 # Allow the local Expo web app to call this development backend.
 app.add_middleware(
@@ -27,6 +29,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Jarvis-Trace-Id", "Server-Timing"],
 )
 
 # Return a simple JSON response so we can verify the backend is running.
@@ -51,11 +54,12 @@ class TTSRequest(BaseModel):
 def chat(request: ChatRequest):
     try:
         #Send the user's message to Gemini and wait for response.
-        interaction = gemini_client.interactions.create(
-            model = "gemini-3.8-flash",
-            input=request.message,
-            **response_options(request.mode),
-        )
+        with provider_span("llm"):
+            interaction = gemini_client.interactions.create(
+                model = "gemini-3.8-flash",
+                input=request.message,
+                **response_options(request.mode),
+            )
 
         #Reject an unexpected successful response that contains no readable text.
         if not interaction.output_text:

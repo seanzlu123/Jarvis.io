@@ -4,6 +4,7 @@ import os
 
 import httpx
 from voice_personas import VoicePersonaId, voice_id_for_persona
+from latency import provider_span
 
 
 class TTSConfigurationError(Exception):
@@ -31,17 +32,18 @@ def synthesize_speech(text: str, persona_id: VoicePersonaId | None = None) -> by
     model_id = os.getenv("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2")
 
     try:
-        response = httpx.post(
-            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
-            params={"output_format": "mp3_44100_128"},
-            headers={
-                "xi-api-key": api_key,
-                "Content-Type": "application/json",
-                "Accept": "audio/mpeg",
-            },
-            json={"text": text, "model_id": model_id},
-            timeout=30.0,
-        )
+        with provider_span("tts"):
+            response = httpx.post(
+                f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
+                params={"output_format": "mp3_44100_128"},
+                headers={
+                    "xi-api-key": api_key,
+                    "Content-Type": "application/json",
+                    "Accept": "audio/mpeg",
+                },
+                json={"text": text, "model_id": model_id},
+                timeout=30.0,
+            )
         response.raise_for_status()
     except httpx.HTTPError as error:
         raise TTSSynthesisError("ElevenLabs request failed.") from error

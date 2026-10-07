@@ -45,6 +45,7 @@ import { getVoicePersona } from './src/voicePersonas';
 import { useReducedMotion } from './src/useReducedMotion';
 import { VoiceLabScreen } from './src/screens/VoiceLabScreen';
 import { useVoicePreference } from './src/useVoicePreference';
+import { createLatencyTrace, type LatencyTrace } from './src/latencyTrace';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 const AUDIO_METER_POLL_INTERVAL_MS = 100;
@@ -104,12 +105,16 @@ function getHeroCopy(state: SessionState, isRecording: boolean) {
 async function saveAudioForPlayback(
   audioResponse: Response,
   requestId: number,
+  trace?: LatencyTrace,
 ): Promise<{ uri: string; cleanup: () => void }> {
   const audioBlob = await audioResponse.blob();
+  trace?.mark('tts_audio_received');
 
   if (audioBlob.size === 0) {
+    trace?.fail('invalid_response');
     throw new Error('The backend returned empty speech audio.');
   }
+  trace?.stage('playback_prepare');
 
   if (Platform.OS === 'web') {
     const uri = URL.createObjectURL(audioBlob);
@@ -145,6 +150,7 @@ export default function App() {
   const [requestError, setRequestError] = useState('');
   const [isRequestPending, setIsRequestPending] = useState(false);
   const activeRequestId = useRef(0);
+  const activeLatencyTrace = useRef<LatencyTrace | null>(null);
   const activeRequestController = useRef<AbortController | null>(null);
   const activePlayer = useRef<AudioPlayer | null>(null);
   const activeAudioCleanup = useRef<(() => void) | null>(null);
@@ -158,6 +164,20 @@ export default function App() {
     audioRecorder,
     AUDIO_METER_POLL_INTERVAL_MS,
   );
+
+  function beginVoiceTrace(requestId: number, source: 'automatic' | 'verified_barge_in' = 'automatic') {
+    activeLatencyTrace.current?.cancel('superseded');
+    activeLatencyTrace.current = createLatencyTrace({
+      requestId,
+      source,
+      isCurrent: () => activeRequestId.current === requestId,
+    });
+  }
+
+  function traceFor(requestId: number) {
+    const trace = activeLatencyTrace.current;
+    return trace?.requestId === requestId ? trace : undefined;
+  }
 
   function resetEndpointingMonitor() {
     endpointingState.current = createEndpointingState();
@@ -218,6 +238,7 @@ export default function App() {
 
     // Advance the voice turn before async recorder cleanup so queued callbacks
     // from the completed player are stale immediately.
+    traceFor(requestId)?.complete();
     const nextRequestId = requestId + 1;
     activeRequestId.current = nextRequestId;
     const shouldDiscardSpeakingCapture =
@@ -259,6 +280,7 @@ export default function App() {
         audioRecorder.getStatus().isRecording;
 
       activeRequestId.current += 1;
+      activeLatencyTrace.current?.cancel('unmount');
       activeRecordingId.current = null;
       finalizingRecordingId.current = null;
       activeRequestController.current?.abort();
@@ -323,6 +345,9 @@ export default function App() {
       { endOfTurnSilenceMs: END_OF_TURN_SILENCE_MS },
     );
     endpointingState.current = endpointingResult.state;
+    // Timestamp receipt in the trace's monotonic domain, not recorder duration.
+    // Silence must NOT overwrite the most recent speech-positive observation.
+    traceFor(recordingId)?.observeSpeech(meterObservation.isSpeech, endpointingResult.decision);
 
     if (
       endpointingResult.decision === 'END_UTTERANCE' &&
@@ -343,6 +368,7 @@ export default function App() {
     requestId: number,
     turnKind: TurnKind,
   ) {
+    const trace = turnKind === 'voice' ? traceFor(requestId) : undefined;
     const player = createAudioPlayer(uri);
     let playbackHasStarted = false;
     activePlayer.current = player;
@@ -354,11 +380,14 @@ export default function App() {
       }
 
       if (status.error) {
+        trace?.stage('playback');
+        trace?.fail('playback_error');
         handleStop();
         setRequestError('Jarvis could not play the speech audio. Please try again.');
         return;
       }
 
+      trace?.observePlayback(status, Platform.OS === 'web');
       if (status.playing && !playbackHasStarted) {
         playbackHasStarted = true;
         setSessionState((currentState) =>
@@ -388,6 +417,11 @@ export default function App() {
         getActiveRequestId: () => activeRequestId.current,
         setActiveRequestId: (requestId) => {
           activeRequestId.current = requestId;
+          activeLatencyTrace.current?.cancel('barge_in');
+          beginVoiceTrace(requestId, 'verified_barge_in');
+          // No fabricated speech timestamp: the adopted capture must produce
+          // a real Listening speech observation, otherwise TTFA stays null.
+          traceFor(requestId)?.stage('listening');
         },
         abortActiveRequest: () => {
           activeRequestController.current?.abort();
@@ -426,6 +460,7 @@ export default function App() {
     // Invalidate first so every later recorder/network/playback continuation
     // observes a stale request before it can mutate the session.
     activeRequestId.current += 1;
+    activeLatencyTrace.current?.cancel('stop');
     activeRecordingId.current = null;
     finalizingRecordingId.current = null;
     resetEndpointingMonitor();
@@ -497,6 +532,12 @@ export default function App() {
 
     activeRecordingId.current = requestId;
     resetEndpointingMonitor();
+    // Speaking-time capture belongs to the current reply, not a new user turn.
+    if (surfaceFailure && activeLatencyTrace.current?.requestId !== requestId) {
+      beginVoiceTrace(requestId);
+    }
+    const trace = surfaceFailure ? traceFor(requestId) : undefined;
+    trace?.stage('recording_prepare');
 
     try {
       const pendingStop = recorderStopPromise.current;
@@ -522,6 +563,7 @@ export default function App() {
         return false;
       }
       audioRecorder.record();
+      trace?.stage('listening');
       return true;
     } catch {
       if (activeRequestId.current !== requestId) {
@@ -532,6 +574,7 @@ export default function App() {
       }
       resetEndpointingMonitor();
       if (surfaceFailure) {
+        trace?.fail('operation_error');
         setRequestError('Jarvis could not start recording. Please try again.');
       }
       return false;
@@ -574,6 +617,9 @@ export default function App() {
     // Meter observations become stale immediately, before the async stop begins.
     activeRecordingId.current = null;
     resetEndpointingMonitor();
+    const trace = traceFor(requestId);
+    trace?.stage('recording_finalize');
+    trace?.mark('recording_finalize_started');
 
     try {
       const result = await finalizeRecordingResource({
@@ -586,10 +632,13 @@ export default function App() {
       });
 
       if (result.status === 'ready') {
+        // Includes resource verification; only then can UTTERANCE_CAPTURED run.
+        trace?.mark('recording_finalize_completed');
         return result.recording;
       }
 
       if (result.status === 'missing' || result.status === 'invalid') {
+        trace?.fail(result.status === 'missing' ? 'missing_recording' : 'invalid_recording');
         setRequestError(
           'Jarvis could not save a valid recording. Listening has resumed.',
         );
@@ -600,6 +649,7 @@ export default function App() {
       if (activeRequestId.current !== requestId) {
         return null;
       }
+      trace?.fail('operation_error');
       setRequestError(
         'Jarvis could not finish recording. Listening has resumed.',
       );
@@ -666,13 +716,16 @@ export default function App() {
     );
 
     let shouldResumeListening = false;
+    const trace = traceFor(recording.requestId);
 
     try {
+      trace?.stage('stt_prepare');
       // Upload the local recording to our backend.
       // The backend returns only recognized transcript text.
       const recognizedTranscript = await transcribeRecording(
         recording.uri,
         controller.signal,
+        trace,
       );
 
       // Stop may have happened while the upload was running.
@@ -704,6 +757,7 @@ export default function App() {
       }
 
       // A failed STT, Gemini, or TTS step returns the armed voice session to Listening.
+      trace?.fail('operation_error');
       setRequestError('Jarvis could not complete the voice request. Please try again.');
       setSessionState((currentState) =>
         transition(currentState, 'VOICE_TURN_FAILED'),
@@ -738,6 +792,7 @@ export default function App() {
     }
 
     // Manual early completion remains available as a debugging fallback.
+    traceFor(recordingId)?.manual();
     requestVoiceRecordingFinalization(recordingId);
   }
 
@@ -750,20 +805,27 @@ export default function App() {
     // Snapshot the saved persona for this turn, including callbacks created
     // before preferences finished loading. Both typed and voice replies use it.
     const personaId = voicePreference.activeIdRef.current;
+    const trace = turnKind === 'voice' ? traceFor(requestId) : undefined;
+    trace?.stage('llm');
+    trace?.mark('llm_request_started');
     // Both typed messages and STT transcripts use this one Gemini request path.
     const chatResponse = await fetch(`${BACKEND_URL}/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...trace?.headers() },
       body: JSON.stringify({ message: text, mode: turnKind === 'voice' ? 'voice' : 'text' }),
       signal: controller.signal,
     });
 
+    trace?.providerTiming('llm', chatResponse.headers);
     if (!chatResponse.ok) {
+      trace?.fail('http_error');
       throw new Error('Chat request failed.');
     }
 
     const chatData: unknown = await chatResponse.json();
+    trace?.mark('llm_response_received');
     if (!hasChatResponse(chatData)) {
+      trace?.fail('invalid_response');
       throw new Error('The backend returned an invalid chat response.');
     }
 
@@ -774,18 +836,22 @@ export default function App() {
 
     setJarvisResponse(chatData.response);
 
+    trace?.stage('tts');
+    trace?.mark('tts_request_started');
     const ttsResponse = await fetch(`${BACKEND_URL}/tts`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...trace?.headers() },
       body: JSON.stringify({ text: chatData.response, persona_id: personaId }),
       signal: controller.signal,
     });
 
+    trace?.providerTiming('tts', ttsResponse.headers);
     if (!ttsResponse.ok) {
+      trace?.fail('http_error');
       throw new Error('Speech request failed.');
     }
 
-    const { uri, cleanup } = await saveAudioForPlayback(ttsResponse, requestId);
+    const { uri, cleanup } = await saveAudioForPlayback(ttsResponse, requestId, trace);
     if (activeRequestId.current !== requestId) {
       cleanup();
       return;
