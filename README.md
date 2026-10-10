@@ -66,10 +66,41 @@ From the repository root, in another terminal:
 npm.cmd run web
 ```
 
-The current development backend URL is `http://127.0.0.1:8000`, so Expo Web on
-the same computer is the supported first test path. A physical phone cannot use
-its own `127.0.0.1` to reach your computer; configuring a LAN backend URL is a
-future development-networking step.
+All frontend backend calls use `src/apiConfig.ts`, which reads
+`EXPO_PUBLIC_API_BASE_URL`. When this variable is absent, **development web only**
+falls back to `http://127.0.0.1:8000`. Native and production builds require an
+explicit value and fail clearly if it is missing. An explicitly empty or malformed
+value fails on every platform; it never silently falls back. Trailing slashes are
+removed. Both HTTP and HTTPS are accepted; configuration does not rewrite the scheme.
+
+The root `.env.example` contains only this public URL setting. For a local
+override, copy it to a root `.env.local` (already ignored by Git). Never copy
+`backend/.env` or provider keys into frontend environment files: `EXPO_PUBLIC_`
+values are embedded in the app and are not secrets.
+
+### Physical iPhone with the backend on Windows
+
+1. On Windows, start the backend with
+   `uv run uvicorn main:app --host 0.0.0.0 --port 8000` from `backend/`.
+2. In the **Mac checkout running Metro/building the iPhone app**, set this in
+   the root `.env.local`, replacing the placeholder with the Windows LAN address:
+
+   ```env
+   EXPO_PUBLIC_API_BASE_URL=http://<reachable-Windows-LAN-IP>:8000
+   ```
+
+3. Ensure the phone can reach Windows on that network/port. The address must be
+   the backend machine, not the Mac's Metro address, `0.0.0.0`, or the phone's
+   loopback address. The local web example value is not suitable for a phone.
+4. Start Metro with `npm start` on the Mac and fully reload the app after changing
+   the variable. For an embedded/release bundle, set the variable in the build
+   environment and rebuild/rebundle; changing Windows `backend/.env` cannot
+   change the iPhone's frontend URL.
+
+No ATS exceptions are added by this configuration. Check the actual native app's
+ATS settings and Local Network permission if LAN access remains blocked.
+For production, explicitly configure an HTTPS API URL such as
+`https://api.example.com`; never rely on the development web fallback.
 
 ## Verify text-to-speech
 

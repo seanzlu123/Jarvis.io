@@ -1,8 +1,7 @@
 import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
 import type { LatencyTrace } from './latencyTrace';
-
-const BACKEND_URL = 'http://127.0.0.1:8000';
+import { API_BASE_URL } from './apiConfig';
 
 function hasTranscript(data: unknown): data is { transcript: string } {
   return (
@@ -61,7 +60,7 @@ export async function transcribeRecording(
   try {
     trace?.stage('stt');
     trace?.mark('stt_request_started');
-    const response = await fetch(`${BACKEND_URL}/stt`, {
+    const response = await fetch(`${API_BASE_URL}/stt`, {
       method: 'POST',
       headers: trace?.headers(),
       body: formData,

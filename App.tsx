@@ -46,8 +46,8 @@ import { useReducedMotion } from './src/useReducedMotion';
 import { VoiceLabScreen } from './src/screens/VoiceLabScreen';
 import { useVoicePreference } from './src/useVoicePreference';
 import { createLatencyTrace, type LatencyTrace } from './src/latencyTrace';
+import { API_BASE_URL } from './src/apiConfig';
 
-const BACKEND_URL = 'http://127.0.0.1:8000';
 const AUDIO_METER_POLL_INTERVAL_MS = 100;
 const END_OF_TURN_SILENCE_MS = 1_200;
 
@@ -809,7 +809,7 @@ export default function App() {
     trace?.stage('llm');
     trace?.mark('llm_request_started');
     // Both typed messages and STT transcripts use this one Gemini request path.
-    const chatResponse = await fetch(`${BACKEND_URL}/chat`, {
+    const chatResponse = await fetch(`${API_BASE_URL}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...trace?.headers() },
       body: JSON.stringify({ message: text, mode: turnKind === 'voice' ? 'voice' : 'text' }),
@@ -838,7 +838,7 @@ export default function App() {
 
     trace?.stage('tts');
     trace?.mark('tts_request_started');
-    const ttsResponse = await fetch(`${BACKEND_URL}/tts`, {
+    const ttsResponse = await fetch(`${API_BASE_URL}/tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...trace?.headers() },
       body: JSON.stringify({ text: chatData.response, persona_id: personaId }),
