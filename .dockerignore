@@ -1,0 +1,32 @@
+# Version control and local tooling
+.git/
+.claude/
+artifacts/
+
+# Frontend dependencies and generated output
+node_modules/
+dist/
+web-build/
+.expo/
+ios/
+android/
+assets/
+
+# Python environments, caches, and compiled files
+.venv/
+backend/.venv/
+__pycache__/
+backend/__pycache__/
+.pytest_cache/
+backend/.pytest_cache/
+.ruff_cache/
+backend/.ruff_cache/
+*.pyc
+*.pyo
+*.pyd
+
+# Runtime-only configuration and secrets
+.env
+.env.*
+backend/.env
+backend/.env.*
