@@ -21,4 +21,16 @@ describe('VoiceV2LatencyTrace', () => {
     trace.mark('turn_commit_decided', 1_200, true);
     expect(trace.snapshot().turn_commit_delay_ms).toBe(300);
   });
+
+  it('exposes milestone presence when playback never starts', () => {
+    const trace = new VoiceV2LatencyTrace();
+    trace.mark('tts_first_audio_received', 100);
+    trace.mark('audio_stream_ready', 110);
+    expect(trace.snapshot()).toMatchObject({
+      tts_first_audio_received: true,
+      audio_stream_ready: true,
+      playback_started: false,
+      post_commit_ttfa_ms: null,
+    });
+  });
 });

@@ -19,6 +19,8 @@ export type VoiceServerEvent =
       generation_id: number;
       segment_id: number;
       audio_url: string;
+      audio_base64?: string;
+      audio_byte_length?: number;
       media_type: 'audio/mpeg';
       playback_strategy: 'completed_phrase_segments';
     }
@@ -30,13 +32,25 @@ export type VoiceServerEvent =
       metrics: Record<string, number | null>;
     }
   | { type: 'turn.cancelled'; turn_id: number; generation_id: number; reason: string }
-  | { type: 'error'; code: string; message: string; recoverable: boolean };
+  | {
+      type: 'error';
+      code: string;
+      message: string;
+      recoverable: boolean;
+      failure_stage?: string;
+      turn_id?: number;
+      generation_id?: number;
+    };
 
 export function resolveVoiceWebSocketUrl(apiBaseUrl = API_BASE_URL) {
   const url = new URL(apiBaseUrl);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.pathname = `${url.pathname.replace(/\/$/, '')}/voice/v2`;
   return url.toString();
+}
+
+export function resolveVoiceAudioUrl(audioPath: string, apiBaseUrl = API_BASE_URL) {
+  return new URL(audioPath, `${apiBaseUrl.replace(/\/$/, '')}/`).toString();
 }
 
 function isVoiceServerEvent(value: unknown): value is VoiceServerEvent {

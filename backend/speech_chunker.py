@@ -15,11 +15,13 @@ class SpeechPhraseChunker:
         first_target_chars: int = 36,
         later_target_chars: int = 72,
         hard_max_chars: int = 140,
+        early_sentence_min_chars: int = 18,
     ) -> None:
         self.buffer = ""
         self.first_target_chars = first_target_chars
         self.later_target_chars = later_target_chars
         self.hard_max_chars = hard_max_chars
+        self.early_sentence_min_chars = early_sentence_min_chars
         self.emitted = 0
 
     def feed(self, delta: str) -> list[str]:
@@ -45,12 +47,16 @@ class SpeechPhraseChunker:
         target = self.first_target_chars if self.emitted == 0 else self.later_target_chars
         for index, character in enumerate(self.buffer):
             end = index + 1
-            if end < target:
-                continue
             if character in "!?;:":
-                return end
+                if end >= target or (
+                    self.emitted == 0 and end >= self.early_sentence_min_chars
+                ):
+                    return end
             if character == "." and self._safe_period(index):
-                return end
+                if end >= target or (
+                    self.emitted == 0 and end >= self.early_sentence_min_chars
+                ):
+                    return end
             if character == "," and end >= target + 24:
                 return end
         if len(self.buffer) < self.hard_max_chars:

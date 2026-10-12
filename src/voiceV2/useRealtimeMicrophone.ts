@@ -13,6 +13,38 @@ export type RealtimePcmFormat = {
   encoding: 'int16';
 };
 
+type DuplexStream = {
+  start: () => Promise<void>;
+};
+
+type AudioModeSetter = typeof setAudioModeAsync;
+
+export const persistentDuplexAudioMode = {
+  allowsRecording: true,
+  playsInSilentMode: true,
+  interruptionMode: 'doNotMix' as const,
+  shouldRouteThroughEarpiece: false,
+};
+
+export async function startPersistentDuplexStream(
+  stream: DuplexStream,
+  setMode: AudioModeSetter = setAudioModeAsync,
+) {
+  await setMode(persistentDuplexAudioMode);
+  await stream.start();
+  // Expo 57 AudioStream.start() changes iOS' shared AVAudioSession category to
+  // record-only. Restore playAndRecord after the stream starts so the
+  // persistent microphone and AudioPlayer can run together through speaker.
+  await setMode(persistentDuplexAudioMode);
+  if (typeof __DEV__ !== 'undefined' && __DEV__) {
+    console.info('[voice-v2:audio]', {
+      stage: 'duplex_audio_session_restored',
+      allows_recording: true,
+      route_preference: 'speaker',
+    });
+  }
+}
+
 export function useRealtimeMicrophone(
   onBuffer: (buffer: AudioStreamBuffer) => void,
 ) {
@@ -49,12 +81,7 @@ export function useRealtimeMicrophone(
     if (!permission.granted) {
       throw new Error('Microphone permission was denied.');
     }
-    await setAudioModeAsync({
-      allowsRecording: true,
-      playsInSilentMode: true,
-      interruptionMode: 'doNotMix',
-    });
-    await stream.start();
+    await startPersistentDuplexStream(stream);
     return {
       sampleRate: stream.sampleRate,
       channels: stream.channels,

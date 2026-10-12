@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AudioStreamBuffer } from 'expo-audio';
 
-import { API_BASE_URL } from '../apiConfig';
 import { createConversationMemory } from '../conversationMemory';
 import type { VoicePersonaId } from '../voicePersonas';
 import {
@@ -9,7 +8,12 @@ import {
   observePcmActivity,
 } from './activityDetector';
 import { AudioOutputManager } from './audioOutputManager';
-import { BackendVoiceClient, type VoiceServerEvent } from './backendVoiceClient';
+import { saveWebSocketAudioSegment } from './audioSegmentTransport';
+import {
+  BackendVoiceClient,
+  resolveVoiceAudioUrl,
+  type VoiceServerEvent,
+} from './backendVoiceClient';
 import { createTurnQualityCounters, VoiceV2LatencyTrace } from './metrics';
 import { downmixInt16Pcm, normalizeScribePcm, scribeSampleRate } from './pcm';
 import {
@@ -33,6 +37,11 @@ import { useRealtimeMicrophone } from './useRealtimeMicrophone';
 
 const ALLOW_UNVERIFIED_BARGE_IN =
   __DEV__ && process.env.EXPO_PUBLIC_V2_ALLOW_UNVERIFIED_BARGE_IN === 'true';
+
+function logAudioDiagnostic(stage: string, metadata: Record<string, unknown>) {
+  if (!__DEV__) return;
+  console.info('[voice-v2:audio]', { stage, ...metadata });
+}
 
 export function useVoiceSessionV2(personaId: VoicePersonaId) {
   const [sessionState, setSessionState] = useState<VoiceSessionV2State>('IDLE');
@@ -76,13 +85,14 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     return turnId === turnIdRef.current && generationId === generationIdRef.current;
   }
 
-  function fail(message: string) {
-    stop();
+  function fail(message: string, failureStage = 'session_error') {
+    logTurnDiagnostics(failureStage);
+    stopInternal();
     setError(message);
     transition('FAIL');
   }
 
-  function logTurnDiagnostics() {
+  function logTurnDiagnostics(failureStage?: string) {
     const quality = qualityRef.current;
     console.info('[voice-v2:turn-metrics]', {
       ...traceRef.current.snapshot(),
@@ -100,6 +110,7 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
       false_speech_starts: quality.falseSpeechStarts,
       reopened_turns: quality.reopenedTurns,
       interruptions: quality.interruptions,
+      failure_stage: failureStage ?? null,
     });
   }
 
@@ -132,7 +143,7 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
         transition('PLAYBACK_STARTED');
       },
       onTurnPlaybackComplete: finishPlayback,
-      onError: fail,
+      onError: (message, failureStage) => fail(message, failureStage),
     });
   }
 
@@ -152,7 +163,8 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
         // Closing the session is already a stronger cancellation boundary.
       }
     }
-    outputRef.current?.cancel();
+    logTurnDiagnostics(`cancel_${reason}`);
+    outputRef.current?.cancel(reason);
     memoryRef.current.cancelPendingTurn(cancelledTurnId || undefined);
     // A final server event may already be in flight when cancel_turn arrives.
     // Advance the client generation immediately so that event is stale here.
@@ -313,7 +325,12 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     if (event.type === 'error') {
       memoryRef.current.cancelPendingTurn(turnIdRef.current || undefined);
       outputRef.current?.cancel();
-      fail(event.message);
+      logAudioDiagnostic('provider_error', {
+        code: event.code,
+        failure_stage: event.failure_stage ?? 'provider_error',
+        recoverable: event.recoverable,
+      });
+      fail(event.message, event.failure_stage ?? 'provider_error');
       return;
     }
     if (!('turn_id' in event) || !('generation_id' in event)) return;
@@ -331,11 +348,57 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
       traceRef.current.mark('tts_first_audio_received');
       traceRef.current.mark('audio_stream_ready');
       transition('AUDIO_READY');
-      outputRef.current?.enqueue({
+      const resolvedAudioUrl = resolveVoiceAudioUrl(event.audio_url);
+      logAudioDiagnostic('audio_stream_ready_received', {
+        turn_id: event.turn_id,
+        generation_id: event.generation_id,
+        segment_id: event.segment_id,
+        audio_byte_length: event.audio_byte_length ?? null,
+      });
+      logAudioDiagnostic('audio_url_resolved', {
+        turn_id: event.turn_id,
+        generation_id: event.generation_id,
+        segment_id: event.segment_id,
+        audio_url: resolvedAudioUrl,
+      });
+
+      let uri = resolvedAudioUrl;
+      let cleanup: (() => void) | undefined;
+      let transport = 'https_url';
+      if (event.audio_base64 && event.audio_byte_length) {
+        try {
+          const prepared = saveWebSocketAudioSegment({
+            turnId: event.turn_id,
+            generationId: event.generation_id,
+            segmentId: event.segment_id,
+            audioBase64: event.audio_base64,
+            audioByteLength: event.audio_byte_length,
+          });
+          uri = prepared.uri;
+          cleanup = prepared.cleanup;
+          transport = 'websocket_base64_local_file';
+        } catch {
+          logAudioDiagnostic('websocket_audio_cache_failed', {
+            turn_id: event.turn_id,
+            generation_id: event.generation_id,
+            segment_id: event.segment_id,
+            fallback: 'https_url',
+          });
+        }
+      }
+      const enqueued = outputRef.current?.enqueue({
         turnId: event.turn_id,
         generationId: event.generation_id,
         segmentId: event.segment_id,
-        uri: `${API_BASE_URL}${event.audio_url}`,
+        uri,
+        cleanup,
+      });
+      logAudioDiagnostic('segment_enqueue_result', {
+        turn_id: event.turn_id,
+        generation_id: event.generation_id,
+        segment_id: event.segment_id,
+        transport,
+        enqueued: Boolean(enqueued),
       });
     } else if (event.type === 'assistant.done') {
       serverMetricsRef.current = event.metrics;
@@ -461,9 +524,24 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     transition('COMMIT_SENT');
   }
 
-  function stop() {
+  function stopInternal() {
     startAttemptRef.current += 1;
-    cancelActiveTurn('stop');
+    const cancelledTurnId = turnIdRef.current;
+    const cancelledGenerationId = generationIdRef.current;
+    if (cancelledTurnId && cancelledGenerationId) {
+      try {
+        backendRef.current?.cancelTurn(
+          cancelledTurnId,
+          cancelledGenerationId,
+          'stop',
+        );
+      } catch {
+        // Closing the session below is a stronger cancellation boundary.
+      }
+    }
+    outputRef.current?.cancel('stop');
+    memoryRef.current.cancelPendingTurn(cancelledTurnId || undefined);
+    if (cancelledGenerationId) generationIdRef.current += 1;
     microphone.stop();
     scribeRef.current?.close();
     scribeRef.current = null;
@@ -480,6 +558,11 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     setSessionState('IDLE');
     setPartialTranscript('');
     setProbableSpeechDuringPlayback(false);
+  }
+
+  function stop() {
+    if (sessionStateRef.current !== 'IDLE') logTurnDiagnostics('stop');
+    stopInternal();
   }
 
   useEffect(() => () => stop(), []);

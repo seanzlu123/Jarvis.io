@@ -1,6 +1,8 @@
 """Provider-neutral Jarvis Voice Session V2 WebSocket protocol."""
 
 import asyncio
+import base64
+import logging
 import os
 from dataclasses import dataclass, field
 from time import perf_counter
@@ -28,10 +30,18 @@ from streaming_tts import (
 from voice_personas import VoicePersonaId
 
 router = APIRouter()
+logger = logging.getLogger("jarvis.voice_v2.audio")
 
 MAX_HISTORY_MESSAGES = 12
 MAX_HISTORY_CONTENT_CHARS = 2_000
 MAX_HISTORY_TOTAL_CHARS = 12_000
+
+
+def _log_audio(stage: str, **metadata: object) -> None:
+    if os.getenv("JARVIS_V2_AUDIO_DIAGNOSTICS", "").lower() != "true":
+        return
+    fields = " ".join(f"{key}={value}" for key, value in metadata.items())
+    logger.info("[voice-v2:audio] stage=%s %s", stage, fields)
 
 
 class V2HistoryMessage(BaseModel):
@@ -108,15 +118,23 @@ async def _send_error(
     message: str,
     *,
     recoverable: bool,
+    failure_stage: str | None = None,
+    turn_id: int | None = None,
+    generation_id: int | None = None,
 ) -> None:
-    await websocket.send_json(
-        {
-            "type": "error",
-            "code": code,
-            "message": message,
-            "recoverable": recoverable,
-        }
-    )
+    payload: dict[str, object] = {
+        "type": "error",
+        "code": code,
+        "message": message,
+        "recoverable": recoverable,
+    }
+    if failure_stage is not None:
+        payload["failure_stage"] = failure_stage
+    if turn_id is not None:
+        payload["turn_id"] = turn_id
+    if generation_id is not None:
+        payload["generation_id"] = generation_id
+    await websocket.send_json(payload)
 
 
 async def _cancel_active(
@@ -175,12 +193,33 @@ async def _generate_turn(
                 return
             if tts_first_text_ms is None:
                 tts_first_text_ms = _milliseconds_since(turn_started)
+            _log_audio(
+                "tts_phrase_synthesis_started",
+                turn_id=event.turn_id,
+                generation_id=event.generation_id,
+                next_segment_id=segment_count + 1,
+                phrase_chars=len(phrase),
+            )
             streamed = await synthesize_phrase_streaming(phrase, session.persona_id)
             if tts_first_audio_ms is None:
                 tts_first_audio_ms = _milliseconds_since(turn_started)
                 tts_provider_first_byte_ms = round(streamed.first_byte_ms, 1)
+            _log_audio(
+                "tts_first_byte_received",
+                turn_id=event.turn_id,
+                generation_id=event.generation_id,
+                next_segment_id=segment_count + 1,
+                provider_first_byte_ms=round(streamed.first_byte_ms, 1),
+            )
             segment_count += 1
             session.segments[(event.turn_id, segment_count)] = streamed.audio
+            _log_audio(
+                "segment_stored",
+                turn_id=event.turn_id,
+                generation_id=event.generation_id,
+                segment_id=segment_count,
+                audio_bytes=len(streamed.audio),
+            )
             await websocket.send_json(
                 {
                     "type": "assistant.audio_stream_ready",
@@ -191,10 +230,30 @@ async def _generate_turn(
                         f"/voice/v2/audio/{session.session_id}/"
                         f"{event.turn_id}/{segment_count}"
                     ),
+                    "audio_base64": base64.b64encode(streamed.audio).decode("ascii"),
+                    "audio_byte_length": len(streamed.audio),
                     "media_type": "audio/mpeg",
                     "playback_strategy": "completed_phrase_segments",
                 }
             )
+            _log_audio(
+                "audio_stream_ready_sent",
+                turn_id=event.turn_id,
+                generation_id=event.generation_id,
+                segment_id=segment_count,
+                audio_bytes=len(streamed.audio),
+                transport="websocket_base64_with_https_fallback",
+            )
+
+    async def queue_phrase(phrase: str, *, final: bool) -> None:
+        _log_audio(
+            "speech_chunk_emitted",
+            turn_id=event.turn_id,
+            generation_id=event.generation_id,
+            phrase_chars=len(phrase),
+            final=final,
+        )
+        await phrase_queue.put(phrase)
 
     worker = asyncio.create_task(tts_worker())
     try:
@@ -225,13 +284,13 @@ async def _generate_turn(
                 }
             )
             for phrase in chunker.feed(delta):
-                await phrase_queue.put(phrase)
+                await queue_phrase(phrase, final=False)
 
         if response_chars == 0:
             raise LLMProviderError("OpenAI returned an empty streaming response.")
         llm_completed_ms = _milliseconds_since(llm_started)
         for phrase in chunker.finish():
-            await phrase_queue.put(phrase)
+            await queue_phrase(phrase, final=True)
         await phrase_queue.put(None)
         await websocket.send_json(
             {
@@ -276,8 +335,11 @@ async def _generate_turn(
             "voice_provider_not_configured",
             "Jarvis Voice V2 is not fully configured on this server.",
             recoverable=True,
+            failure_stage="provider_configuration",
+            turn_id=event.turn_id,
+            generation_id=event.generation_id,
         )
-    except (LLMProviderError, StreamingTTSError):
+    except LLMProviderError:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
         await _send_error(
@@ -285,6 +347,27 @@ async def _generate_turn(
             "voice_provider_failed",
             "Jarvis could not complete this voice turn.",
             recoverable=True,
+            failure_stage="llm_provider",
+            turn_id=event.turn_id,
+            generation_id=event.generation_id,
+        )
+    except StreamingTTSError:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        _log_audio(
+            "tts_synthesis_failed",
+            turn_id=event.turn_id,
+            generation_id=event.generation_id,
+            failure_stage="tts_provider",
+        )
+        await _send_error(
+            websocket,
+            "voice_provider_failed",
+            "Jarvis could not complete this voice turn.",
+            recoverable=True,
+            failure_stage="tts_provider",
+            turn_id=event.turn_id,
+            generation_id=event.generation_id,
         )
     except Exception:
         worker.cancel()
@@ -294,6 +377,9 @@ async def _generate_turn(
             "voice_turn_failed",
             "Jarvis could not complete this voice turn.",
             recoverable=True,
+            failure_stage="voice_turn",
+            turn_id=event.turn_id,
+            generation_id=event.generation_id,
         )
 
 
@@ -328,10 +414,29 @@ async def create_scribe_token():
 
 @router.get("/voice/v2/audio/{session_id}/{turn_id}/{segment_id}")
 def get_audio_segment(session_id: str, turn_id: int, segment_id: int):
+    _log_audio(
+        "audio_get_requested",
+        session_id=session_id,
+        turn_id=turn_id,
+        segment_id=segment_id,
+    )
     session = _sessions.get(session_id)
     audio = session.segments.get((turn_id, segment_id)) if session else None
     if audio is None:
+        _log_audio(
+            "audio_get_404",
+            session_id=session_id,
+            turn_id=turn_id,
+            segment_id=segment_id,
+        )
         raise HTTPException(status_code=404, detail="Audio segment is unavailable.")
+    _log_audio(
+        "audio_get_success",
+        session_id=session_id,
+        turn_id=turn_id,
+        segment_id=segment_id,
+        audio_bytes=len(audio),
+    )
     return Response(
         content=audio,
         media_type="audio/mpeg",

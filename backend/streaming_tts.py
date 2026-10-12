@@ -2,6 +2,7 @@
 
 import base64
 import json
+import logging
 import os
 from dataclasses import dataclass
 from time import perf_counter
@@ -10,6 +11,16 @@ from urllib.parse import quote
 import websockets
 
 from voice_personas import VoicePersonaId, voice_id_for_persona
+
+
+logger = logging.getLogger("jarvis.voice_v2.audio")
+
+
+def _log_audio(stage: str, **metadata: object) -> None:
+    if os.getenv("JARVIS_V2_AUDIO_DIAGNOSTICS", "").lower() != "true":
+        return
+    fields = " ".join(f"{key}={value}" for key, value in metadata.items())
+    logger.info("[voice-v2:audio] stage=%s %s", stage, fields)
 
 
 class StreamingTTSConfigurationError(Exception):
@@ -77,17 +88,30 @@ async def synthesize_phrase_streaming(
                 message = json.loads(raw_message)
                 encoded_audio = message.get("audio")
                 if encoded_audio:
+                    decoded_audio = base64.b64decode(encoded_audio, validate=True)
                     if first_byte_ms is None:
                         first_byte_ms = (perf_counter() - request_started) * 1_000
-                    audio.extend(base64.b64decode(encoded_audio, validate=True))
+                        _log_audio(
+                            "tts_first_byte_received",
+                            provider_first_byte_ms=round(first_byte_ms, 1),
+                            chunk_bytes=len(decoded_audio),
+                        )
+                    audio.extend(decoded_audio)
                 if message.get("isFinal"):
                     break
     except Exception as error:
+        _log_audio("tts_synthesis_failed", failure_stage="tts_provider")
         raise StreamingTTSError("ElevenLabs streaming TTS failed.") from error
 
     is_mp3 = audio.startswith(b"ID3") or (
         len(audio) >= 2 and audio[0] == 0xFF and audio[1] & 0xE0 == 0xE0
     )
     if not is_mp3:
+        _log_audio("tts_synthesis_failed", failure_stage="invalid_audio")
         raise StreamingTTSError("ElevenLabs streaming TTS returned invalid audio.")
+    _log_audio(
+        "tts_phrase_completed",
+        audio_bytes=len(audio),
+        provider_first_byte_ms=round(first_byte_ms or 0.0, 1),
+    )
     return StreamedPhrase(bytes(audio), first_byte_ms or 0.0)

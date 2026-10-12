@@ -262,6 +262,27 @@ resume-after-commit, average observed commit delay, false speech starts,
 reopened turns, and interruptions. Logs contain numbers, enum labels, IDs, and
 reasons only—never transcripts, prompts, replies, audio, or credentials.
 
+Playback failure snapshots are emitted on timeout, player error, provider error,
+Stop, and cancellation. Development-only `[voice-v2:audio]` stages cover phrase
+chunking, TTS first byte/completion, WebSocket audio delivery, HTTPS fallback,
+queueing, player construction, playback status, and timeout without logging text
+or audio content.
+
+## iOS playback transport
+
+Expo SDK 57's native `AudioStream.start()` changes the shared iOS audio session
+to record-only after the app has configured recording. V2 therefore reapplies
+`allowsRecording: true`, `playsInSilentMode: true`, and
+`shouldRouteThroughEarpiece: false` after PCM capture starts. This preserves the
+persistent microphone while restoring record-and-play speaker output.
+
+Completed phrase MP3s now travel as phrase-bounded base64 payloads on the existing Voice
+V2 WebSocket and are written to temporary local MP3 files before `AudioPlayer`
+starts. This matches V1's proven local-file playback semantics and removes the
+new client's dependency on a later HTTP request reaching the same ECS process.
+The HTTPS URL and process-memory segment map remain temporarily for compatibility
+with the already-deployed client and should not be treated as durable storage.
+
 ## Validation snapshot (2026-10-10, one development machine/network)
 
 These small samples are engineering smokes, not statistically meaningful UX
@@ -413,8 +434,9 @@ availability, and no percentile or physical playback claim can be made.
 
 ## Known risks and next work
 
-- Direct Scribe over the React Native WebSocket and actual iOS sample format
-  still require physical-device validation.
+- The restored duplex audio session and same-WebSocket local-file playback still
+  require physical-iPhone validation; this document does not claim audible native
+  playback until that test passes.
 - Completed phrase MP3s may have small inter-segment gaps. True progressive
   native playback is not claimed; evaluate it on iOS before replacing the queue.
 - Standard per-phrase TTS WebSockets are used, not ElevenLabs multi-context.

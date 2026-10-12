@@ -186,8 +186,14 @@ The backend `/voice/v2` WebSocket streams GPT-6 Luna text deltas, chunks them in
 speech phrases, and starts ElevenLabs Flash v2.5 WebSocket synthesis while later
 text is still arriving. Because incremental native PCM playback has not been
 validated, the current `completed_phrase_segments` strategy queues small completed
-MP3 phrases through Expo Audio. Turn and generation IDs make late text/audio events
-harmless after Stop, continuation recovery, or cancellation.
+MP3 phrases through Expo Audio. Each completed phrase travels on the existing V2
+WebSocket as base64, is written to a short-lived local cache file, and is deleted
+after playback; the process-local HTTPS segment URL remains a compatibility
+fallback for older clients. On iOS, V2 restores the shared audio session to
+record-and-play speaker mode after Expo starts persistent PCM capture. Turn and
+generation IDs make late text/audio events harmless after Stop, continuation
+recovery, or cancellation, and a bounded playback-start timeout prevents silent
+stalls.
 
 Automatic activity-based interruption during assistant playback is deliberately
 off because activity detection is not speaker verification. An explicit

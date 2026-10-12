@@ -22,3 +22,17 @@ def test_flush_emits_short_tail_once():
         assert chunker.feed(token) == []
     assert chunker.finish() == ["Robert Downey Jr."]
     assert chunker.finish() == []
+
+
+def test_short_complete_first_sentence_emits_before_finish():
+    chunker = SpeechPhraseChunker()
+    assert chunker.feed("I hear you loud and clear.") == [
+        "I hear you loud and clear."
+    ]
+    assert chunker.finish() == []
+
+
+def test_tiny_sentence_waits_for_finish_to_preserve_prosody():
+    chunker = SpeechPhraseChunker()
+    assert chunker.feed("Yes.") == []
+    assert chunker.finish() == ["Yes."]

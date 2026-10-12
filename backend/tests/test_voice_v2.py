@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,7 +12,7 @@ import llm
 import main
 import voice_v2
 from response_policy import CONCISE_VOICE_INSTRUCTIONS
-from streaming_tts import StreamedPhrase
+from streaming_tts import StreamedPhrase, StreamingTTSError
 
 
 def test_v2_model_defaults_to_gpt_6_and_is_server_allowlisted(monkeypatch):
@@ -189,6 +191,8 @@ def test_v2_websocket_streams_text_completed_audio_segments_and_metrics(monkeypa
         audio_event = next(
             event for event in events if event["type"] == "assistant.audio_stream_ready"
         )
+        assert base64.b64decode(audio_event["audio_base64"]) == b"ID3-test-audio"
+        assert audio_event["audio_byte_length"] == len(b"ID3-test-audio")
         audio = client.get(audio_event["audio_url"])
         assert audio.status_code == 200
         assert audio.content == b"ID3-test-audio"
@@ -201,6 +205,98 @@ def test_v2_websocket_streams_text_completed_audio_segments_and_metrics(monkeypa
             "commit_reason": "adaptive_threshold",
         }
         socket.send_json({"type": "session.stop"})
+
+
+def test_short_response_is_synthesized_and_audio_ready_precedes_done(monkeypatch):
+    async def fake_reply(*_args, **_kwargs):
+        yield "I hear you loud and clear."
+
+    synthesize = AsyncMock(
+        return_value=StreamedPhrase(b"ID3-short-response", first_byte_ms=8.0)
+    )
+    monkeypatch.setattr(voice_v2, "stream_openai_reply", fake_reply)
+    monkeypatch.setattr(voice_v2, "synthesize_phrase_streaming", synthesize)
+
+    with TestClient(main.app).websocket_connect("/voice/v2") as socket:
+        socket.send_json({"type": "session.start", "persona_id": "nova"})
+        socket.receive_json()
+        socket.send_json({
+            "type": "user_turn",
+            "turn_id": 1,
+            "generation_id": 1,
+            "transcript": "Check check check",
+            "history": [],
+            "completion_class": "COMPLETE",
+            "adaptive_threshold_ms": 480,
+            "commit_reason": "adaptive_threshold",
+        })
+        events = []
+        while not events or events[-1]["type"] != "assistant.done":
+            events.append(socket.receive_json())
+
+    event_types = [event["type"] for event in events]
+    assert event_types.index("assistant.audio_stream_ready") < event_types.index("assistant.done")
+    synthesize.assert_awaited_once_with("I hear you loud and clear.", "nova")
+
+
+def test_tts_failure_after_text_is_sent_as_safe_protocol_error(monkeypatch):
+    async def fake_reply(*_args, **_kwargs):
+        yield "I hear you loud and clear."
+
+    async def failed_synthesis(*_args, **_kwargs):
+        raise StreamingTTSError("provider detail that must not escape")
+
+    monkeypatch.setattr(voice_v2, "stream_openai_reply", fake_reply)
+    monkeypatch.setattr(voice_v2, "synthesize_phrase_streaming", failed_synthesis)
+
+    with TestClient(main.app).websocket_connect("/voice/v2") as socket:
+        socket.send_json({"type": "session.start", "persona_id": "nova"})
+        socket.receive_json()
+        socket.send_json({
+            "type": "user_turn",
+            "turn_id": 1,
+            "generation_id": 1,
+            "transcript": "Check check check",
+            "history": [],
+            "completion_class": "COMPLETE",
+            "adaptive_threshold_ms": 480,
+            "commit_reason": "adaptive_threshold",
+        })
+        events = []
+        while not events or events[-1]["type"] != "error":
+            events.append(socket.receive_json())
+
+    error = events[-1]
+    assert "assistant.text.delta" in [event["type"] for event in events]
+    assert error == {
+        "type": "error",
+        "code": "voice_provider_failed",
+        "message": "Jarvis could not complete this voice turn.",
+        "recoverable": True,
+        "failure_stage": "tts_provider",
+        "turn_id": 1,
+        "generation_id": 1,
+    }
+    assert "provider detail" not in str(error)
+
+
+def test_audio_get_diagnostics_cover_success_and_404(monkeypatch, caplog):
+    monkeypatch.setenv("JARVIS_V2_AUDIO_DIAGNOSTICS", "true")
+    caplog.set_level(logging.INFO, logger="jarvis.voice_v2.audio")
+    session = voice_v2.VoiceSession("diagnostic-session", "nova")
+    session.segments[(1, 1)] = b"ID3-diagnostic"
+    voice_v2._sessions[session.session_id] = session
+    try:
+        client = TestClient(main.app)
+        assert client.get("/voice/v2/audio/diagnostic-session/1/1").status_code == 200
+        assert client.get("/voice/v2/audio/diagnostic-session/1/2").status_code == 404
+    finally:
+        voice_v2._sessions.pop(session.session_id, None)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("stage=audio_get_requested" in message for message in messages)
+    assert any("stage=audio_get_success" in message for message in messages)
+    assert any("stage=audio_get_404" in message for message in messages)
 
 
 def test_cancel_invalidates_generation_and_deletes_queued_audio(monkeypatch):

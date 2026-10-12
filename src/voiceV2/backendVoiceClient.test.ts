@@ -4,6 +4,7 @@ vi.mock('../apiConfig', () => ({ API_BASE_URL: 'http://127.0.0.1:8000' }));
 
 import {
   BackendVoiceClient,
+  resolveVoiceAudioUrl,
   resolveVoiceWebSocketUrl,
 } from './backendVoiceClient';
 
@@ -44,6 +45,12 @@ describe('BackendVoiceClient startup', () => {
   it('preserves an API base path while converting local HTTP to WS', () => {
     expect(resolveVoiceWebSocketUrl('http://backend.example.test/api')).toBe(
       'ws://backend.example.test/api/voice/v2',
+    );
+  });
+
+  it('resolves an audio path without relying on string concatenation', () => {
+    expect(resolveVoiceAudioUrl('/voice/v2/audio/session/1/1', 'https://api.example.test/')).toBe(
+      'https://api.example.test/voice/v2/audio/session/1/1',
     );
   });
 

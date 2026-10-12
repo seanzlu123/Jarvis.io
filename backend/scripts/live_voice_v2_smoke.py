@@ -103,6 +103,8 @@ def backend_websocket_smoke() -> None:
     first_delta_ms: float | None = None
     first_audio_ms: float | None = None
     audio_bytes = 0
+    websocket_audio_bytes = 0
+    valid_mp3_segments = 0
     client = TestClient(main.app)
     with client.websocket_connect("/voice/v2") as socket:
         socket.send_json({"type": "session.start", "persona_id": "nova"})
@@ -127,9 +129,23 @@ def backend_websocket_smoke() -> None:
                 first_delta_ms = (perf_counter() - started) * 1_000
             if event["type"] == "assistant.audio_stream_ready":
                 first_audio_ms = first_audio_ms or (perf_counter() - started) * 1_000
+                inline_audio = base64.b64decode(event["audio_base64"], validate=True)
+                if len(inline_audio) != event["audio_byte_length"]:
+                    raise RuntimeError("inline_audio_length_mismatch")
+                is_mp3 = inline_audio.startswith(b"ID3") or (
+                    len(inline_audio) >= 2
+                    and inline_audio[0] == 0xFF
+                    and inline_audio[1] & 0xE0 == 0xE0
+                )
+                if not is_mp3:
+                    raise RuntimeError("inline_audio_invalid_mp3")
                 audio = client.get(event["audio_url"])
                 audio.raise_for_status()
+                if audio.content != inline_audio:
+                    raise RuntimeError("audio_transport_mismatch")
                 audio_bytes += len(audio.content)
+                websocket_audio_bytes += len(inline_audio)
+                valid_mp3_segments += 1
             if event["type"] in ("assistant.done", "error"):
                 break
         socket.send_json({"type": "session.stop"})
@@ -139,7 +155,8 @@ def backend_websocket_smoke() -> None:
         "backend_voice_v2: "
         f"terminal_event={event_types[-1]} first_delta_ms={first_delta_label} "
         f"first_audio_ready_ms={first_audio_label} full_ms={(perf_counter() - started) * 1000:.1f} "
-        f"audio_bytes={audio_bytes} event_count={len(event_types)}"
+        f"http_audio_bytes={audio_bytes} websocket_audio_bytes={websocket_audio_bytes} "
+        f"valid_mp3_segments={valid_mp3_segments} event_count={len(event_types)}"
     )
 
 

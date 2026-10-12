@@ -76,6 +76,9 @@ export class VoiceV2LatencyTrace {
       llm_ttft_ms: duration('llm_request_started', 'llm_first_delta'),
       llm_total_ms: duration('llm_request_started', 'llm_completed'),
       tts_first_byte_ms: duration('tts_first_text_sent', 'tts_first_audio_received'),
+      tts_first_audio_received: this.events.has('tts_first_audio_received'),
+      audio_stream_ready: this.events.has('audio_stream_ready'),
+      playback_started: this.events.has('playback_started'),
       post_commit_ttfa_ms: duration('turn_commit_decided', 'playback_started'),
       ttfa_ms: duration('last_speech_observed', 'playback_started'),
     };
