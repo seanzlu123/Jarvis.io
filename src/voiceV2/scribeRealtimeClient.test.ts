@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createPcmSendGateState, routePcmFrame } from './pcmSendGate';
 import { ScribeRealtimeClient } from './scribeRealtimeClient';
 
 vi.mock('../apiConfig', () => ({ API_BASE_URL: 'http://127.0.0.1:8000' }));
@@ -78,5 +79,49 @@ describe('ScribeRealtimeClient', () => {
     socket!.onmessage?.({ data: JSON.stringify({ message_type: 'session_started' }) });
     const messages = socket!.sent.map((value) => JSON.parse(value));
     expect(messages.at(-1)).toMatchObject({ commit: true });
+  });
+
+  it('manual commit flushes meaningful pending PCM without gated silence', () => {
+    let socket: FakeWebSocket | undefined;
+    globalThis.WebSocket = class extends FakeWebSocket {
+      constructor(url: string) { super(url); socket = this; }
+    } as unknown as typeof WebSocket;
+    const client = new ScribeRealtimeClient('single-use', 16_000, {
+      onPartial: vi.fn(),
+      onCommitted: vi.fn(),
+      onError: vi.fn(),
+    });
+    client.connect();
+    socket!.readyState = FakeWebSocket.OPEN;
+    socket!.onmessage?.({ data: JSON.stringify({ message_type: 'session_started' }) });
+
+    let gate = createPcmSendGateState();
+    const speech = routePcmFrame(gate, {
+      activity: 'SPEECH_STARTED',
+      timestampMs: 0,
+      sampleRate: 16_000,
+      pcm: new Uint8Array(3_200).fill(7),
+    });
+    gate = speech.state;
+    for (const chunk of speech.chunksToSend) client.sendPcm(chunk);
+    gate = routePcmFrame(gate, {
+      activity: 'SILENCE_STARTED',
+      timestampMs: 200,
+      sampleRate: 16_000,
+      pcm: new Uint8Array(0),
+    }).state;
+    const gated = routePcmFrame(gate, {
+      activity: 'SILENCE_CONTINUES',
+      timestampMs: 500,
+      sampleRate: 16_000,
+      pcm: new Uint8Array(3_200).fill(1),
+    });
+    expect(gated.chunksToSend).toEqual([]);
+
+    client.commit();
+    const messages = socket!.sent.map((value) => JSON.parse(value));
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ commit: true });
+    expect(messages[0].audio_base_64).toHaveLength(Math.ceil(3_200 / 3) * 4);
   });
 });

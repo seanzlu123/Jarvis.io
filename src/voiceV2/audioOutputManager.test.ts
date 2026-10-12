@@ -26,6 +26,21 @@ function fakePlayer() {
   };
 }
 
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushPlaybackPreparation() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -180,5 +195,285 @@ describe('AudioOutputManager', () => {
     vi.advanceTimersByTime(2_000);
     expect(started).toHaveBeenCalledWith(1, 1);
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('prepares and disposes playback cleanly across three consecutive turns', async () => {
+    vi.useFakeTimers();
+    const players = [fakePlayer(), fakePlayer(), fakePlayer()];
+    const cleanups = [vi.fn(), vi.fn(), vi.fn()];
+    const factory = vi
+      .fn()
+      .mockReturnValueOnce(players[0])
+      .mockReturnValueOnce(players[1])
+      .mockReturnValueOnce(players[2]);
+    const beforePlayback = vi.fn(async () => {});
+    const started = vi.fn();
+    const completed = vi.fn();
+    const onError = vi.fn();
+    const manager = new AudioOutputManager(
+      {
+        beforePlayback,
+        onPlaybackStarted: started,
+        onTurnPlaybackComplete: completed,
+        onError,
+      },
+      factory,
+      1_000,
+      false,
+    );
+
+    for (let turn = 1; turn <= 3; turn += 1) {
+      manager.beginTurn(turn, turn);
+      manager.enqueue({
+        turnId: turn,
+        generationId: turn,
+        segmentId: 1,
+        uri: `turn-${turn}`,
+        cleanup: cleanups[turn - 1],
+      });
+      await flushPlaybackPreparation();
+      expect(players[turn - 1].play).toHaveBeenCalledOnce();
+      players[turn - 1].emit({
+        playing: true,
+        isLoaded: true,
+        didJustFinish: false,
+      });
+      manager.markServerDone(turn, turn);
+      players[turn - 1].emit({ playing: false, didJustFinish: true });
+    }
+
+    vi.advanceTimersByTime(2_000);
+    expect(beforePlayback).toHaveBeenCalledTimes(3);
+    expect(factory).toHaveBeenCalledTimes(3);
+    expect(started).toHaveBeenCalledTimes(3);
+    expect(completed.mock.calls).toEqual([
+      [1, 1],
+      [2, 2],
+      [3, 3],
+    ]);
+    for (const player of players) expect(player.remove).toHaveBeenCalledOnce();
+    for (const cleanup of cleanups) expect(cleanup).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('serializes preparation before each phrase segment in one turn', async () => {
+    const first = fakePlayer();
+    const second = fakePlayer();
+    const factory = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const beforePlayback = vi.fn(async () => {});
+    const manager = new AudioOutputManager(
+      {
+        beforePlayback,
+        onPlaybackStarted: vi.fn(),
+        onTurnPlaybackComplete: vi.fn(),
+        onError: vi.fn(),
+      },
+      factory,
+    );
+    manager.beginTurn(1, 1);
+    manager.enqueue({ turnId: 1, generationId: 1, segmentId: 1, uri: 'one' });
+    manager.enqueue({ turnId: 1, generationId: 1, segmentId: 2, uri: 'two' });
+
+    await flushPlaybackPreparation();
+    expect(beforePlayback).toHaveBeenCalledOnce();
+    expect(factory).toHaveBeenCalledOnce();
+    first.emit({ playing: false, didJustFinish: true });
+    await flushPlaybackPreparation();
+
+    expect(beforePlayback).toHaveBeenCalledTimes(2);
+    expect(beforePlayback).toHaveBeenNthCalledWith(1, {
+      turnId: 1,
+      generationId: 1,
+      segmentId: 1,
+      queueLength: 0,
+    });
+    expect(beforePlayback).toHaveBeenNthCalledWith(2, {
+      turnId: 1,
+      generationId: 1,
+      segmentId: 2,
+      queueLength: 0,
+    });
+    expect(factory).toHaveBeenNthCalledWith(1, 'one');
+    expect(factory).toHaveBeenNthCalledWith(2, 'two');
+    expect(second.play).toHaveBeenCalledOnce();
+  });
+
+  it('does not construct a player when Stop wins an in-flight preparation', async () => {
+    const preparation = deferred();
+    const cleanup = vi.fn();
+    const factory = vi.fn(() => fakePlayer());
+    const onError = vi.fn();
+    const manager = new AudioOutputManager(
+      {
+        beforePlayback: () => preparation.promise,
+        onPlaybackStarted: vi.fn(),
+        onTurnPlaybackComplete: vi.fn(),
+        onError,
+      },
+      factory,
+    );
+    manager.beginTurn(1, 1);
+    manager.enqueue({
+      turnId: 1,
+      generationId: 1,
+      segmentId: 1,
+      uri: 'one',
+      cleanup,
+    });
+
+    manager.cancel('stop');
+    preparation.resolve();
+    await flushPlaybackPreparation();
+
+    expect(factory).not.toHaveBeenCalled();
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('lets a new turn play while an obsolete preparation resolves later', async () => {
+    const obsoletePreparation = deferred();
+    const oldCleanup = vi.fn();
+    const newCleanup = vi.fn();
+    const newPlayer = fakePlayer();
+    const factory = vi.fn(() => newPlayer);
+    const beforePlayback = vi
+      .fn<() => Promise<void>>()
+      .mockReturnValueOnce(obsoletePreparation.promise)
+      .mockResolvedValueOnce();
+    const started = vi.fn();
+    const onError = vi.fn();
+    const manager = new AudioOutputManager(
+      {
+        beforePlayback,
+        onPlaybackStarted: started,
+        onTurnPlaybackComplete: vi.fn(),
+        onError,
+      },
+      factory,
+    );
+    manager.beginTurn(1, 1);
+    manager.enqueue({
+      turnId: 1,
+      generationId: 1,
+      segmentId: 1,
+      uri: 'obsolete',
+      cleanup: oldCleanup,
+    });
+    manager.beginTurn(2, 2);
+    manager.enqueue({
+      turnId: 2,
+      generationId: 2,
+      segmentId: 1,
+      uri: 'current',
+      cleanup: newCleanup,
+    });
+    await flushPlaybackPreparation();
+
+    expect(factory).toHaveBeenCalledOnce();
+    expect(factory).toHaveBeenCalledWith('current');
+    expect(newPlayer.play).toHaveBeenCalledOnce();
+    obsoletePreparation.resolve();
+    await flushPlaybackPreparation();
+    newPlayer.emit({ playing: true, isLoaded: true, didJustFinish: false });
+
+    expect(factory).toHaveBeenCalledOnce();
+    expect(oldCleanup).toHaveBeenCalledOnce();
+    expect(newCleanup).not.toHaveBeenCalled();
+    expect(started).toHaveBeenCalledWith(2, 2);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('ignores an old player callback after the next turn starts', async () => {
+    vi.useFakeTimers();
+    const first = fakePlayer();
+    const second = fakePlayer();
+    const firstCleanup = vi.fn();
+    const secondCleanup = vi.fn();
+    const factory = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const started = vi.fn();
+    const onError = vi.fn();
+    const manager = new AudioOutputManager(
+      {
+        beforePlayback: async () => {},
+        onPlaybackStarted: started,
+        onTurnPlaybackComplete: vi.fn(),
+        onError,
+      },
+      factory,
+      1_000,
+      false,
+    );
+
+    manager.beginTurn(1, 1);
+    manager.enqueue({
+      turnId: 1,
+      generationId: 1,
+      segmentId: 1,
+      uri: 'one',
+      cleanup: firstCleanup,
+    });
+    await flushPlaybackPreparation();
+    first.emit({ playing: true, isLoaded: true, didJustFinish: false });
+    first.emit({ playing: false, didJustFinish: true });
+    manager.beginTurn(2, 2);
+    manager.enqueue({
+      turnId: 2,
+      generationId: 2,
+      segmentId: 1,
+      uri: 'two',
+      cleanup: secondCleanup,
+    });
+    await flushPlaybackPreparation();
+
+    first.emit({ playing: false, didJustFinish: true });
+    vi.advanceTimersByTime(500);
+    second.emit({ playing: true, isLoaded: true, didJustFinish: false });
+
+    expect(second.play).toHaveBeenCalledOnce();
+    expect(second.remove).not.toHaveBeenCalled();
+    expect(firstCleanup).toHaveBeenCalledOnce();
+    expect(secondCleanup).not.toHaveBeenCalled();
+    expect(started.mock.calls).toEqual([
+      [1, 1],
+      [2, 2],
+    ]);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('cleans up without creating a player when playback preparation fails', async () => {
+    vi.useFakeTimers();
+    const cleanup = vi.fn();
+    const factory = vi.fn(() => fakePlayer());
+    const onError = vi.fn();
+    const manager = new AudioOutputManager(
+      {
+        beforePlayback: async () => {
+          throw new Error('audio session unavailable');
+        },
+        onPlaybackStarted: vi.fn(),
+        onTurnPlaybackComplete: vi.fn(),
+        onError,
+      },
+      factory,
+      1_000,
+      false,
+    );
+    manager.beginTurn(1, 1);
+    manager.enqueue({
+      turnId: 1,
+      generationId: 1,
+      segmentId: 1,
+      uri: 'one',
+      cleanup,
+    });
+    await flushPlaybackPreparation();
+    vi.advanceTimersByTime(2_000);
+
+    expect(factory).not.toHaveBeenCalled();
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledWith(
+      'Jarvis could not initialize Voice V2 audio playback.',
+      'playback_initialization',
+    );
   });
 });

@@ -26,16 +26,22 @@ export const persistentDuplexAudioMode = {
   shouldRouteThroughEarpiece: false,
 };
 
+export async function preparePersistentDuplexPlayback(
+  setMode: AudioModeSetter = setAudioModeAsync,
+) {
+  await setMode(persistentDuplexAudioMode);
+}
+
 export async function startPersistentDuplexStream(
   stream: DuplexStream,
   setMode: AudioModeSetter = setAudioModeAsync,
 ) {
-  await setMode(persistentDuplexAudioMode);
+  await preparePersistentDuplexPlayback(setMode);
   await stream.start();
   // Expo 57 AudioStream.start() changes iOS' shared AVAudioSession category to
   // record-only. Restore playAndRecord after the stream starts so the
   // persistent microphone and AudioPlayer can run together through speaker.
-  await setMode(persistentDuplexAudioMode);
+  await preparePersistentDuplexPlayback(setMode);
   if (typeof __DEV__ !== 'undefined' && __DEV__) {
     console.info('[voice-v2:audio]', {
       stage: 'duplex_audio_session_restored',

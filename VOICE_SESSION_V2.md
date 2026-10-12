@@ -104,13 +104,15 @@ Thresholds are:
 
 ```text
 speechOn  = max(0.018, noiseFloor * 3.2)
-speechOff = max(0.011, noiseFloor * 1.8)
+speechOff = max(0.011, noiseFloor * 1.8, speechOn * 0.75)
 ```
 
 The different on/off thresholds provide hysteresis. A voice candidate must last
 120 ms; silence must last 180 ms. This rejects short spikes and prevents rapid
-flapping around a single threshold. Confirmed silence returns the detector to a
-non-speaking state so a later utterance produces a fresh `SPEECH_STARTED`.
+flapping around a single threshold. The off-to-on floor also prevents steady
+near-threshold room noise from latching the detector in the speaking state.
+Confirmed silence returns the detector to a non-speaking state so a later
+utterance produces a fresh `SPEECH_STARTED`.
 
 This is speech activity, not identity. It cannot tell Sean from another person,
 the television, or Jarvis's own voice.
@@ -145,12 +147,19 @@ NEUTRAL               PauseProfile threshold (cold 900; range 650..1600 ms)
 LIKELY_INCOMPLETE     1500 ms
 no partial transcript 1100 ms
 transcript stability   250 ms
+transcript revision veto 900 ms maximum after confirmed silence
 hard maximum          2800 ms
 ```
 
 Normal commit requires both the class-specific silence threshold and a stable
-partial transcript. The hard maximum prevents indefinite waiting. An empty
-partial has its own fallback so a short utterance cannot hang forever.
+partial transcript during the first 900 ms of confirmed silence. After that
+finite refinement window, transcript changes alone cannot override the audio
+endpoint. The 2800 ms hard maximum remains authoritative in all cases. A local
+delta classifier labels `NO_CHANGE`, `REVISION`, `SMALL_EXTENSION`, and
+`LARGE_EXTENSION`; cumulative large append-growth relative to the transcript at
+last real speech is counted as suspicious, but V2 does not truncate or rewrite
+the committed transcript. An empty partial has its own fallback so a short
+utterance cannot hang forever.
 
 ### False-commit recovery
 
@@ -172,7 +181,8 @@ UI, memory, or playback.
 
 ```text
 on observation(audio, time, partial, assistantAudioStarted):
-    update partial and lastPartialChangeTime when it changes
+    classify partial delta and update lastPartialChangeTime when it changes
+    remember lastRealSpeechTime and transcriptAtLastRealSpeech from audio
 
     if phase == COMMITTING and speech and not assistantAudioStarted:
         phase = USER_SPEAKING
@@ -201,6 +211,7 @@ on observation(audio, time, partial, assistantAudioStarted):
         class = completionScorer.score(partial)
         threshold = computeCommitThreshold(class, PauseProfile, hasPartial)
         stable = emptyPartial or time - lastPartialChange >= 250 ms
+                 or silence >= 900 ms
         if silence >= 2800 ms or (silence >= threshold and stable):
             phase = COMMITTING
             return COMMIT_TURN(class, threshold, reason)
@@ -210,12 +221,17 @@ on observation(audio, time, partial, assistantAudioStarted):
 
 ## Streaming and playback details
 
-The app sends resampled/downmixed PCM directly to Scribe in 160 ms chunks,
-which is inside ElevenLabs' documented 0.1–1 second recommendation. It requests
-16 kHz mono int16 but trusts Expo's actual `sampleRate` and `channels`. Supported
-actual rates are advertised directly to Scribe; an unsupported actual rate is
-linearly resampled to 16 kHz. Language is locked to English (`eng`) and commit
-strategy is manual.
+The app resamples/downmixes PCM before a local activity-controlled transport
+gate. `SPEECH_STARTED` flushes bounded pre-roll and the current frame;
+`SPEECH_CONTINUES` sends normally; `SILENCE_STARTED` opens a 240 ms trailing
+tail; later `SILENCE_CONTINUES` frames are withheld; and `NO_ACTIVITY` is never
+sent. While gated, only the newest 200 ms of PCM is retained in memory for
+resume pre-roll. No recording file is created. Scribe batches the PCM it does
+receive into 160 ms chunks, inside ElevenLabs' documented 0.1–1 second
+recommendation. It requests 16 kHz mono int16 but trusts Expo's actual
+`sampleRate` and `channels`. Supported actual rates are advertised directly to
+Scribe; an unsupported actual rate is linearly resampled to 16 kHz. Language is
+locked to English (`eng`) and commit strategy is manual.
 
 After a committed transcript, the backend immediately starts the OpenAI
 Responses stream using `gpt-6-luna`, `reasoning={"effort":"none"}` and
@@ -259,8 +275,14 @@ availability, and provider TTS first byte.
 
 Turn-quality diagnostics include premature commits, late continuations,
 resume-after-commit, average observed commit delay, false speech starts,
-reopened turns, and interruptions. Logs contain numbers, enum labels, IDs, and
-reasons only—never transcripts, prompts, replies, audio, or credentials.
+reopened turns, interruptions, last-real-speech timing, post-speech transcript
+change timing, suspicious silence revisions, and transcript-delta class. PCM
+transport diagnostics add frames received/sent/gated, pre-roll frames flushed,
+the first silence-gating timestamp, and resumed-speech count. Development-only,
+throttled `[voice-v2:activity]` summaries include RMS, noise floor, on/off
+thresholds, activity class, and speaking state. Logs contain numbers, enum
+labels, IDs, and reasons only—never transcripts, prompts, replies, audio, or
+credentials.
 
 Playback failure snapshots are emitted on timeout, player error, provider error,
 Stop, and cancellation. Development-only `[voice-v2:audio]` stages cover phrase
@@ -272,9 +294,18 @@ or audio content.
 
 Expo SDK 57's native `AudioStream.start()` changes the shared iOS audio session
 to record-only after the app has configured recording. V2 therefore reapplies
-`allowsRecording: true`, `playsInSilentMode: true`, and
-`shouldRouteThroughEarpiece: false` after PCM capture starts. This preserves the
-persistent microphone while restoring record-and-play speaker output.
+`allowsRecording: true`, `playsInSilentMode: true`,
+`interruptionMode: 'doNotMix'`, and `shouldRouteThroughEarpiece: false` after
+PCM capture starts. This preserves the persistent microphone while restoring
+record-and-play speaker output.
+
+V2 also awaits that supported duplex mode immediately before every completed
+phrase segment creates a fresh native player. Per-segment preparation is
+intentional: each phrase has a separate player lifecycle, and physical-iPhone
+reliability is more important than avoiding a small mode-setting call. After the
+await, the output manager rechecks its existing lifecycle, turn, and generation
+ownership. A Stop, cancellation, or supersession therefore makes a stale
+completion a no-op without introducing another cancellation system.
 
 Completed phrase MP3s now travel as phrase-bounded base64 payloads on the existing Voice
 V2 WebSocket and are written to temporary local MP3 files before `AudioPlayer`
@@ -283,7 +314,7 @@ new client's dependency on a later HTTP request reaching the same ECS process.
 The HTTPS URL and process-memory segment map remain temporarily for compatibility
 with the already-deployed client and should not be treated as durable storage.
 
-## Validation snapshot (2026-10-10, one development machine/network)
+## Validation snapshots (2026-10-10 through 2026-10-11, one development machine/network)
 
 These small samples are engineering smokes, not statistically meaningful UX
 measurements.
@@ -315,6 +346,22 @@ Summary: fixed average 1200 ms, 2 premature, 0 late; adaptive average
 1071.25 ms, 0 premature, 1 late. These are scripted expected outcomes, not
 real-user rates.
 
+### SYNTHETIC SPEECH-END BENCHMARK: ungated vs audio-gated Scribe input
+
+| Scenario | Old commit / sent / gated | New commit / sent / gated | Premature |
+|---|---:|---:|---:|
+| Clean question | 500 ms / 8 / 0 | 500 ms / 5 / 3 | no |
+| Counting then silence | 2800 ms / 31 / 0 | 900 ms / 5 / 7 | no |
+| Stutter and filler | 500 ms / 16 / 0 | 500 ms / 12 / 6 | no |
+| 900 ms thinking pause | 500 ms / 19 / 0 | 500 ms / 12 / 9 | no |
+| Stable ambient noise | 500 ms / 8 / 0 | 500 ms / 5 / 3 | no |
+
+Commit delay is measured from the final confirmed silence boundary. Frame counts
+are deterministic 100 ms synthetic observations, not device measurements. In
+the counting case, the old model receives changing synthetic partials through
+hard max; the new model stops feeding silence and commits after the bounded
+revision window.
+
 ### Live provider/protocol smokes
 
 - File-based/synthetic chain: 104,026 fixture PCM bytes; Scribe first partial
@@ -331,9 +378,10 @@ real-user rates.
 - Exported Expo web smoke: V2 boundary rendered, one backend WebSocket opened,
   native-only PCM failure was explicit, Stop cleanup ran, and no reconnect loop
   or page error occurred.
-- TypeScript: passed. Frontend: 26 files / 208 tests passed. Backend: 73 tests
-  passed. Docker image build and isolated
-  container `/health` returned `{"status":"ok"}`.
+- Current local regression gate: TypeScript passed; frontend 32 files / 243
+  tests passed; backend 78 tests passed; exported-web smoke passed; and the
+  Docker image built successfully. Earlier isolated container health validation
+  returned `{"status":"ok"}`.
 
 The target is p50 TTFA below 1.5 seconds and p95 below 2.5 seconds. The available
 single final backend result is above the p50 target for completed-audio

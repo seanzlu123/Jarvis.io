@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createActivityDiagnosticState,
   createActivityDetectorState,
+  observeActivityDiagnostic,
   observePcmActivity,
 } from './activityDetector';
 
@@ -23,6 +25,15 @@ describe('PCM activity detector', () => {
     let state = createActivityDetectorState();
     state = observePcmActivity(state, frame(12_000), 0).state;
     const quiet = observePcmActivity(state, frame(100), 80);
+    expect(quiet.activity).toBe('NO_ACTIVITY');
+    expect(quiet.state.isSpeaking).toBe(false);
+  });
+
+  it('does not reopen speech for a 40ms click during silence', () => {
+    let state = createActivityDetectorState();
+    state = observePcmActivity(state, frame(100), 0).state;
+    state = observePcmActivity(state, frame(12_000), 100).state;
+    const quiet = observePcmActivity(state, frame(100), 140);
     expect(quiet.activity).toBe('NO_ACTIVITY');
     expect(quiet.state.isSpeaking).toBe(false);
   });
@@ -59,6 +70,32 @@ describe('PCM activity detector', () => {
     state = observePcmActivity(silent.state, frame(8_000), 600).state;
     expect(observePcmActivity(state, frame(8_000), 730).activity).toBe(
       'SPEECH_STARTED',
+    );
+  });
+
+  it('exits speech for stable elevated room noise near the hysteresis boundary', () => {
+    let state = createActivityDetectorState();
+    state = observePcmActivity(state, frame(8_000), 0).state;
+    state = observePcmActivity(state, frame(8_000), 130).state;
+    state = observePcmActivity(state, frame(400), 200).state;
+    const silent = observePcmActivity(state, frame(400), 390);
+    expect(silent.rms).toBeGreaterThan(0.011);
+    expect(silent.activity).toBe('SILENCE_STARTED');
+  });
+
+  it('throttles activity diagnostics but always reports transitions', () => {
+    let diagnostic = createActivityDiagnosticState();
+    let observed = observeActivityDiagnostic(diagnostic, 'NO_ACTIVITY', 0);
+    expect(observed.shouldLog).toBe(true);
+    diagnostic = observed.state;
+    observed = observeActivityDiagnostic(diagnostic, 'NO_ACTIVITY', 100);
+    expect(observed.shouldLog).toBe(false);
+    diagnostic = observed.state;
+    observed = observeActivityDiagnostic(diagnostic, 'SPEECH_STARTED', 120);
+    expect(observed.shouldLog).toBe(true);
+    diagnostic = observed.state;
+    expect(observeActivityDiagnostic(diagnostic, 'SPEECH_CONTINUES', 500).shouldLog).toBe(
+      true,
     );
   });
 });

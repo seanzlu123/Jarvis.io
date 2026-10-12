@@ -12,6 +12,10 @@ import {
   type TurnCompletionClass,
   type TurnCompletionScorer,
 } from './completionScorer';
+import {
+  classifyTranscriptDelta,
+  type TranscriptDeltaKind,
+} from './transcriptDelta';
 
 export type TurnManagerPhase =
   | 'ARMED'
@@ -37,8 +41,13 @@ export type TurnManagerState = {
   phase: TurnManagerPhase;
   speechStartedAtMs: number | null;
   silenceStartedAtMs: number | null;
+  lastRealSpeechAtMs: number | null;
   lastPartialTranscript: string;
   lastTranscriptChangeAtMs: number | null;
+  transcriptAtLastRealSpeech: string;
+  transcriptChangeAfterSpeechMs: number | null;
+  suspiciousSilenceRevisionCount: number;
+  lastTranscriptDeltaKind: TranscriptDeltaKind;
   pauseProfile: PauseProfile;
 };
 
@@ -47,6 +56,7 @@ export type TurnManagerConfig = {
   incompleteThresholdMs: number;
   emptyTranscriptThresholdMs: number;
   transcriptStabilityMs: number;
+  transcriptRevisionGraceMs: number;
   hardMaxSilenceMs: number;
   pauseProfile: PauseProfileConfig;
 };
@@ -56,6 +66,7 @@ export const DEFAULT_TURN_MANAGER_CONFIG: TurnManagerConfig = {
   incompleteThresholdMs: 1_500,
   emptyTranscriptThresholdMs: 1_100,
   transcriptStabilityMs: 250,
+  transcriptRevisionGraceMs: 900,
   hardMaxSilenceMs: 2_800,
   pauseProfile: DEFAULT_PAUSE_PROFILE_CONFIG,
 };
@@ -72,8 +83,13 @@ export function createTurnManagerState(): TurnManagerState {
     phase: 'ARMED',
     speechStartedAtMs: null,
     silenceStartedAtMs: null,
+    lastRealSpeechAtMs: null,
     lastPartialTranscript: '',
     lastTranscriptChangeAtMs: null,
+    transcriptAtLastRealSpeech: '',
+    transcriptChangeAfterSpeechMs: null,
+    suspiciousSilenceRevisionCount: 0,
+    lastTranscriptDeltaKind: 'NO_CHANGE',
     pauseProfile: createPauseProfile(),
   };
 }
@@ -100,17 +116,44 @@ export function observeTurn(
 ): { state: TurnManagerState; actions: TurnManagerAction[] } {
   const state = { ...current };
   const partial = observation.partialTranscript?.trim();
-  if (partial !== undefined && partial !== state.lastPartialTranscript) {
-    state.lastPartialTranscript = partial;
-    state.lastTranscriptChangeAtMs = observation.timestampMs;
-  }
-
   const speech =
     observation.audioActivity === 'SPEECH_STARTED' ||
     observation.audioActivity === 'SPEECH_CONTINUES';
   const silence =
     observation.audioActivity === 'SILENCE_STARTED' ||
     observation.audioActivity === 'SILENCE_CONTINUES';
+
+  if (speech) {
+    state.lastRealSpeechAtMs = observation.timestampMs;
+    state.transcriptChangeAfterSpeechMs = null;
+    if (partial !== undefined) state.transcriptAtLastRealSpeech = partial;
+  }
+
+  if (partial !== undefined && partial !== state.lastPartialTranscript) {
+    const delta = classifyTranscriptDelta(state.lastPartialTranscript, partial);
+    state.lastPartialTranscript = partial;
+    state.lastTranscriptChangeAtMs = observation.timestampMs;
+    state.lastTranscriptDeltaKind = delta;
+
+    const inConfirmedSilence =
+      state.phase === 'POSSIBLE_END' && state.silenceStartedAtMs !== null && !speech;
+    if (inConfirmedSilence) {
+      state.transcriptChangeAfterSpeechMs = Math.max(
+        0,
+        observation.timestampMs -
+          (state.lastRealSpeechAtMs ?? state.silenceStartedAtMs ?? observation.timestampMs),
+      );
+      const growthFromRealSpeech = classifyTranscriptDelta(
+        state.transcriptAtLastRealSpeech,
+        partial,
+      );
+      if (growthFromRealSpeech === 'LARGE_EXTENSION' || delta === 'LARGE_EXTENSION') {
+        state.suspiciousSilenceRevisionCount += 1;
+      }
+    } else if (state.phase === 'USER_SPEAKING' || speech) {
+      state.transcriptAtLastRealSpeech = partial;
+    }
+  }
 
   // Speech can resume after our manual commit request but before Scribe has
   // returned the stable committed prefix. Keep listening, then consume that
@@ -178,7 +221,9 @@ export function observeTurn(
         ? Number.POSITIVE_INFINITY
         : observation.timestampMs - state.lastTranscriptChangeAtMs;
     const hardMax = silenceMs >= config.hardMaxSilenceMs;
-    const stableEnough = !transcript || stableMs >= config.transcriptStabilityMs;
+    const transcriptVetoExpired = silenceMs >= config.transcriptRevisionGraceMs;
+    const stableEnough =
+      !transcript || stableMs >= config.transcriptStabilityMs || transcriptVetoExpired;
 
     if (hardMax || (silenceMs >= thresholdMs && stableEnough)) {
       state.phase = 'COMMITTING';

@@ -9,6 +9,7 @@ export type ActivityDetectorConfig = {
   noiseEwmaAlpha: number;
   speechOnRatio: number;
   speechOffRatio: number;
+  speechOffToOnRatio: number;
   minSpeechOnRms: number;
   minSpeechOffRms: number;
   minVoicedMs: number;
@@ -19,6 +20,7 @@ export const DEFAULT_ACTIVITY_DETECTOR_CONFIG: ActivityDetectorConfig = {
   noiseEwmaAlpha: 0.08,
   speechOnRatio: 3.2,
   speechOffRatio: 1.8,
+  speechOffToOnRatio: 0.75,
   minSpeechOnRms: 0.018,
   minSpeechOffRms: 0.011,
   minVoicedMs: 120,
@@ -41,6 +43,11 @@ export type ActivityObservation = {
   speechOffThreshold: number;
 };
 
+export type ActivityDiagnosticState = {
+  lastLoggedAtMs: number | null;
+  lastActivity: AudioActivity | null;
+};
+
 export function createActivityDetectorState(
   initialNoiseFloorRms = 0.004,
 ): ActivityDetectorState {
@@ -50,6 +57,29 @@ export function createActivityDetectorState(
     voicedCandidateAtMs: null,
     silenceCandidateAtMs: null,
     silenceAnnounced: false,
+  };
+}
+
+export function createActivityDiagnosticState(): ActivityDiagnosticState {
+  return { lastLoggedAtMs: null, lastActivity: null };
+}
+
+export function observeActivityDiagnostic(
+  current: ActivityDiagnosticState,
+  activity: AudioActivity,
+  observedAtMs: number,
+  throttleMs = 400,
+): { state: ActivityDiagnosticState; shouldLog: boolean } {
+  const transitioned = current.lastActivity !== activity;
+  const intervalElapsed =
+    current.lastLoggedAtMs === null || observedAtMs - current.lastLoggedAtMs >= throttleMs;
+  const shouldLog = transitioned || intervalElapsed;
+  return {
+    state: {
+      lastActivity: activity,
+      lastLoggedAtMs: shouldLog ? observedAtMs : current.lastLoggedAtMs,
+    },
+    shouldLog,
   };
 }
 
@@ -77,6 +107,7 @@ export function observePcmActivity(
   const speechOffThreshold = Math.max(
     config.minSpeechOffRms,
     current.noiseFloorRms * config.speechOffRatio,
+    speechOnThreshold * config.speechOffToOnRatio,
   );
   const state = { ...current };
 

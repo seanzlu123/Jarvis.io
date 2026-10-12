@@ -8,6 +8,7 @@ vi.mock('expo-audio', () => ({
 vi.mock('react-native', () => ({ Platform: { OS: 'ios' } }));
 
 import {
+  preparePersistentDuplexPlayback,
   persistentDuplexAudioMode,
   startPersistentDuplexStream,
 } from './useRealtimeMicrophone';
@@ -33,5 +34,19 @@ describe('persistent Voice V2 audio session', () => {
     ]);
     expect(setMode).toHaveBeenNthCalledWith(1, persistentDuplexAudioMode);
     expect(setMode).toHaveBeenNthCalledWith(2, persistentDuplexAudioMode);
+  });
+
+  it('reapplies the supported duplex speaker mode before playback', async () => {
+    const setMode = vi.fn(async () => {});
+
+    await preparePersistentDuplexPlayback(setMode);
+
+    expect(setMode).toHaveBeenCalledOnce();
+    expect(setMode).toHaveBeenCalledWith({
+      allowsRecording: true,
+      playsInSilentMode: true,
+      interruptionMode: 'doNotMix',
+      shouldRouteThroughEarpiece: false,
+    });
   });
 });

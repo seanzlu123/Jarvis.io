@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_TURN_MANAGER_CONFIG,
   armForNextTurn,
   createTurnManagerState,
   markTurnCommitted,
@@ -105,9 +106,93 @@ describe('adaptive Turn Manager matrix', () => {
 
   it('hard-commits an unfinished or changing partial instead of hanging', () => {
     let state = speakingThenSilent('I wanted to...');
-    state = observe(state, 'SILENCE_CONTINUES', 2_500, 'I wanted to ask...').state;
-    const action = actionType(state, 2_900, 'I wanted to ask...');
+    const config = {
+      ...DEFAULT_TURN_MANAGER_CONFIG,
+      transcriptRevisionGraceMs: 10_000,
+    };
+    state = observeTurn(
+      state,
+      {
+        audioActivity: 'SILENCE_CONTINUES',
+        timestampMs: 2_500,
+        partialTranscript: 'I wanted to ask...',
+      },
+      config,
+    ).state;
+    const action = observeTurn(
+      state,
+      {
+        audioActivity: 'SILENCE_CONTINUES',
+        timestampMs: 2_900,
+        partialTranscript: 'I wanted to ask something...',
+      },
+      config,
+    ).actions[0];
     expect(action).toMatchObject({ type: 'COMMIT_TURN', reason: 'hard_max' });
+  });
+
+  it('lets confirmed audio silence outrank continuous counting growth', () => {
+    const spoken = 'check check check 1 2 3 4 5 6 7 8 9 10';
+    let state = speakingThenSilent(spoken);
+    const growth = ['11', '12', '13', '20', '50', '100'];
+    let decision = observe(state, 'SILENCE_CONTINUES', 300, `${spoken} ${growth[0]}`);
+    state = decision.state;
+    for (let index = 1; index < growth.length; index += 1) {
+      decision = observe(
+        state,
+        'SILENCE_CONTINUES',
+        300 + index * 100,
+        `${spoken} ${growth.slice(0, index + 1).join(' ')}`,
+      );
+      state = decision.state;
+    }
+    expect(state.suspiciousSilenceRevisionCount).toBeGreaterThan(0);
+    const bounded = observe(state, 'SILENCE_CONTINUES', 1_000, `${spoken} 11 12 13 20 50 100 212`);
+    expect(bounded.actions[0]).toMatchObject({ type: 'COMMIT_TURN' });
+  });
+
+  it('hard max commits even when a partial changes every 200ms', () => {
+    let state = speakingThenSilent('I wanted to...');
+    const config = {
+      ...DEFAULT_TURN_MANAGER_CONFIG,
+      transcriptRevisionGraceMs: 10_000,
+    };
+    for (let timestampMs = 300; timestampMs < 2_900; timestampMs += 200) {
+      const observed = observeTurn(
+        state,
+        {
+          audioActivity: 'SILENCE_CONTINUES',
+          timestampMs,
+          partialTranscript: `I wanted to ${timestampMs}`,
+        },
+        config,
+      );
+      expect(observed.actions[0].type).toBe('WAIT');
+      state = observed.state;
+    }
+    const hardMax = observeTurn(
+      state,
+      {
+        audioActivity: 'SILENCE_CONTINUES',
+        timestampMs: 2_900,
+        partialTranscript: 'I wanted to 2900',
+      },
+      config,
+    );
+    expect(hardMax.actions[0]).toMatchObject({
+      type: 'COMMIT_TURN',
+      reason: 'hard_max',
+    });
+  });
+
+  it('preserves filler and stutter pauses before eventually committing the question', () => {
+    let state = speakingThenSilent('Jarvis, uh... I... I was wondering...');
+    let result = observe(state, 'SILENCE_CONTINUES', 900, 'Jarvis, uh... I... I was wondering...');
+    expect(result.actions[0].type).toBe('WAIT');
+    result = observe(result.state, 'SPEECH_STARTED', 1_000, "what's two plus two?");
+    expect(result.actions[0].type).toBe('RESUME_SPEAKING');
+    state = observe(result.state, 'SILENCE_STARTED', 1_100, "what's two plus two?").state;
+    expect(actionType(state, 1_580, "what's two plus two?").type).toBe('COMMIT_TURN');
   });
 
   it('gracefully commits a short utterance with no partial transcript', () => {

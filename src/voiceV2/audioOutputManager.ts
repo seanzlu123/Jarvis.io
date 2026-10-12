@@ -13,12 +13,20 @@ type Segment = {
   cleanup?: () => void;
 };
 
+export type AudioPlaybackPreparation = Pick<
+  Segment,
+  'turnId' | 'generationId' | 'segmentId'
+> & {
+  queueLength: number;
+};
+
 export type AudioOutputFailureStage =
   | 'playback_initialization'
   | 'playback_start_timeout'
   | 'playback_status_error';
 
 type OutputCallbacks = {
+  beforePlayback?: (preparation: AudioPlaybackPreparation) => Promise<void>;
   onPlaybackStarted: (turnId: number, generationId: number) => void;
   onTurnPlaybackComplete: (turnId: number, generationId: number) => void;
   onError: (message: string, failureStage: AudioOutputFailureStage) => void;
@@ -36,8 +44,9 @@ export class AudioOutputManager {
   private activeTurnId = 0;
   private activeGenerationId = 0;
   private queue: Segment[] = [];
+  private preparingSegment: Segment | null = null;
   private player: ManagedPlayer | null = null;
-  private activeCleanup: (() => void) | null = null;
+  private activeSegment: Segment | null = null;
   private playbackStartTimer: ReturnType<typeof setTimeout> | null = null;
   private serverDone = false;
   private playbackStarted = false;
@@ -68,7 +77,7 @@ export class AudioOutputManager {
         segment_id: segment.segmentId,
         queue_length: this.queue.length,
       });
-      segment.cleanup?.();
+      this.cleanupSegment(segment);
       return false;
     }
     this.queue.push(segment);
@@ -89,18 +98,20 @@ export class AudioOutputManager {
   }
 
   cancel(reason = 'cancelled') {
-    const queueLength = this.queue.length;
+    const queueLength = this.queue.length + (this.preparingSegment ? 1 : 0);
     this.lifecycle += 1;
     this.clearPlaybackStartTimer();
-    for (const segment of this.queue) segment.cleanup?.();
-    this.queue = [];
+    this.queueAndCleanupRemaining();
+    const preparingSegment = this.preparingSegment;
+    this.preparingSegment = null;
+    this.cleanupSegment(preparingSegment);
     this.serverDone = false;
     this.playbackStarted = false;
     const player = this.player;
-    const cleanup = this.activeCleanup;
+    const activeSegment = this.activeSegment;
     this.player = null;
-    this.activeCleanup = null;
-    this.disposePlayer(player, cleanup, true);
+    this.activeSegment = null;
+    this.disposePlayer(player, activeSegment, true);
     this.log('playback_cancelled', {
       turn_id: this.activeTurnId,
       generation_id: this.activeGenerationId,
@@ -118,15 +129,63 @@ export class AudioOutputManager {
   }
 
   private playNext() {
-    if (this.player || this.queue.length === 0) return;
+    if (this.player || this.preparingSegment || this.queue.length === 0) return;
     const segment = this.queue.shift()!;
     const lifecycle = this.lifecycle;
+    this.preparingSegment = segment;
+    this.log('playback_prepare_started', {
+      turn_id: segment.turnId,
+      generation_id: segment.generationId,
+      segment_id: segment.segmentId,
+      queue_length: this.queue.length,
+    });
+
+    let preparation: Promise<void> | undefined;
+    try {
+      preparation = this.callbacks.beforePlayback?.({
+        turnId: segment.turnId,
+        generationId: segment.generationId,
+        segmentId: segment.segmentId,
+        queueLength: this.queue.length,
+      });
+    } catch {
+      this.failPreparation(segment, lifecycle);
+      return;
+    }
+
+    if (!preparation) {
+      this.startPreparedSegment(segment, lifecycle);
+      return;
+    }
+    void preparation.then(
+      () => this.startPreparedSegment(segment, lifecycle),
+      () => this.failPreparation(segment, lifecycle),
+    );
+  }
+
+  private startPreparedSegment(segment: Segment, lifecycle: number) {
+    if (!this.isPreparationCurrent(segment, lifecycle)) {
+      if (this.preparingSegment === segment) this.preparingSegment = null;
+      this.cleanupSegment(segment);
+      this.log('playback_prepare_cancelled_stale', {
+        turn_id: segment.turnId,
+        generation_id: segment.generationId,
+        segment_id: segment.segmentId,
+        queue_length: this.queue.length,
+      });
+      return;
+    }
+    this.preparingSegment = null;
+    this.startPlayer(segment, lifecycle);
+  }
+
+  private startPlayer(segment: Segment, lifecycle: number) {
     let firstStatusReceived = false;
     let segmentPlaybackStarted = false;
     try {
       const player = this.createPlayer(segment.uri);
       this.player = player;
-      this.activeCleanup = segment.cleanup ?? null;
+      this.activeSegment = segment;
       this.log('player_constructed', {
         turn_id: segment.turnId,
         generation_id: segment.generationId,
@@ -134,7 +193,11 @@ export class AudioOutputManager {
         queue_length: this.queue.length,
       });
       player.addListener('playbackStatusUpdate', (status) => {
-        if (lifecycle !== this.lifecycle || !this.isActive(segment.turnId, segment.generationId)) {
+        if (
+          lifecycle !== this.lifecycle ||
+          this.player !== player ||
+          !this.isActive(segment.turnId, segment.generationId)
+        ) {
           return;
         }
         if (!firstStatusReceived) {
@@ -189,9 +252,8 @@ export class AudioOutputManager {
           });
           if (this.player === player) {
             this.player = null;
-            const cleanup = this.activeCleanup;
-            this.activeCleanup = null;
-            this.disposePlayer(player, cleanup, false);
+            this.activeSegment = null;
+            this.disposePlayer(player, segment, false);
           }
           this.playNext();
           this.finishIfReady();
@@ -231,10 +293,9 @@ export class AudioOutputManager {
     } catch {
       this.clearPlaybackStartTimer();
       const player = this.player;
-      const cleanup = this.activeCleanup ?? segment.cleanup ?? null;
       this.player = null;
-      this.activeCleanup = null;
-      this.disposePlayer(player, cleanup, false);
+      this.activeSegment = null;
+      this.disposePlayer(player, segment, false);
       this.queueAndCleanupRemaining();
       this.lifecycle += 1;
       this.log('playback_initialization_failed', {
@@ -259,9 +320,8 @@ export class AudioOutputManager {
     this.clearPlaybackStartTimer();
     if (this.player === player) {
       this.player = null;
-      const cleanup = this.activeCleanup;
-      this.activeCleanup = null;
-      this.disposePlayer(player, cleanup, true);
+      this.activeSegment = null;
+      this.disposePlayer(player, segment, true);
     }
     this.queueAndCleanupRemaining();
     this.lifecycle += 1;
@@ -269,27 +329,88 @@ export class AudioOutputManager {
   }
 
   private queueAndCleanupRemaining() {
-    for (const queued of this.queue) queued.cleanup?.();
+    for (const queued of this.queue) this.cleanupSegment(queued);
     this.queue = [];
+  }
+
+  private failPreparation(segment: Segment, lifecycle: number) {
+    if (!this.isPreparationCurrent(segment, lifecycle)) {
+      if (this.preparingSegment === segment) this.preparingSegment = null;
+      this.cleanupSegment(segment);
+      this.log('playback_prepare_cancelled_stale', {
+        turn_id: segment.turnId,
+        generation_id: segment.generationId,
+        segment_id: segment.segmentId,
+        queue_length: this.queue.length,
+      });
+      return;
+    }
+    this.preparingSegment = null;
+    this.cleanupSegment(segment);
+    this.queueAndCleanupRemaining();
+    this.lifecycle += 1;
+    this.log('playback_initialization_failed', {
+      turn_id: segment.turnId,
+      generation_id: segment.generationId,
+      segment_id: segment.segmentId,
+      queue_length: 0,
+    });
+    this.callbacks.onError(
+      'Jarvis could not initialize Voice V2 audio playback.',
+      'playback_initialization',
+    );
+  }
+
+  private isPreparationCurrent(segment: Segment, lifecycle: number) {
+    return (
+      lifecycle === this.lifecycle &&
+      this.preparingSegment === segment &&
+      this.isActive(segment.turnId, segment.generationId)
+    );
+  }
+
+  private cleanupSegment(segment: Segment | null) {
+    const cleanup = segment?.cleanup;
+    if (segment) segment.cleanup = undefined;
+    try {
+      cleanup?.();
+    } catch {
+      // Cache cleanup is best effort.
+    }
   }
 
   private disposePlayer(
     player: ManagedPlayer | null,
-    cleanup: (() => void) | null,
+    segment: Segment | null,
     pause: boolean,
   ) {
     try {
       player?.removeAllListeners('playbackStatusUpdate');
-      if (pause) player?.pause();
-      player?.remove();
     } catch {
       // Generation IDs make any surviving native callback harmless.
-    } finally {
+    }
+    if (pause) {
       try {
-        cleanup?.();
+        player?.pause();
       } catch {
-        // Cache cleanup is best effort.
+        // Removal below is still required when pausing fails.
       }
+    }
+    try {
+      player?.remove();
+    } catch {
+      // Native disposal is best effort after ownership has been invalidated.
+    }
+    this.cleanupSegment(segment);
+    if (player || segment) {
+      this.log('player_disposed', {
+        turn_id: segment?.turnId ?? this.activeTurnId,
+        generation_id: segment?.generationId ?? this.activeGenerationId,
+        segment_id: segment?.segmentId ?? null,
+        player_present: Boolean(player),
+        paused: pause,
+        queue_length: this.queue.length,
+      });
     }
   }
 
@@ -300,7 +421,14 @@ export class AudioOutputManager {
   }
 
   private finishIfReady() {
-    if (!this.serverDone || this.player || this.queue.length > 0) return;
+    if (
+      !this.serverDone ||
+      this.preparingSegment ||
+      this.player ||
+      this.queue.length > 0
+    ) {
+      return;
+    }
     this.callbacks.onTurnPlaybackComplete(this.activeTurnId, this.activeGenerationId);
   }
 

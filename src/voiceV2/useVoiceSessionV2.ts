@@ -4,7 +4,9 @@ import type { AudioStreamBuffer } from 'expo-audio';
 import { createConversationMemory } from '../conversationMemory';
 import type { VoicePersonaId } from '../voicePersonas';
 import {
+  createActivityDiagnosticState,
   createActivityDetectorState,
+  observeActivityDiagnostic,
   observePcmActivity,
 } from './activityDetector';
 import { AudioOutputManager } from './audioOutputManager';
@@ -16,6 +18,11 @@ import {
 } from './backendVoiceClient';
 import { createTurnQualityCounters, VoiceV2LatencyTrace } from './metrics';
 import { downmixInt16Pcm, normalizeScribePcm, scribeSampleRate } from './pcm';
+import {
+  createPcmSendGateState,
+  pcmTransportDiagnosticMetrics,
+  routePcmFrame,
+} from './pcmSendGate';
 import {
   ScribeRealtimeClient,
   fetchScribeSingleUseToken,
@@ -33,7 +40,10 @@ import {
   observeTurn,
   type TurnManagerAction,
 } from './turnManager';
-import { useRealtimeMicrophone } from './useRealtimeMicrophone';
+import {
+  preparePersistentDuplexPlayback,
+  useRealtimeMicrophone,
+} from './useRealtimeMicrophone';
 
 const ALLOW_UNVERIFIED_BARGE_IN =
   __DEV__ && process.env.EXPO_PUBLIC_V2_ALLOW_UNVERIFIED_BARGE_IN === 'true';
@@ -53,6 +63,8 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
 
   const sessionStateRef = useRef<VoiceSessionV2State>('IDLE');
   const activityRef = useRef(createActivityDetectorState());
+  const activityDiagnosticRef = useRef(createActivityDiagnosticState());
+  const pcmSendGateRef = useRef(createPcmSendGateState());
   const turnManagerRef = useRef(createTurnManagerState());
   const memoryRef = useRef(createConversationMemory());
   const qualityRef = useRef(createTurnQualityCounters());
@@ -67,6 +79,7 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
   const assistantTextRef = useRef('');
   const committedPrefixRef = useRef('');
   const awaitingCommittedPrefixRef = useRef(false);
+  const partialTranscriptRef = useRef('');
   const lastPcmTimestampMsRef = useRef(0);
   const serverMetricsRef = useRef<Record<string, number | null>>({});
   const commitDiagnosticRef = useRef<{
@@ -94,9 +107,11 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
 
   function logTurnDiagnostics(failureStage?: string) {
     const quality = qualityRef.current;
+    const turn = turnManagerRef.current;
     console.info('[voice-v2:turn-metrics]', {
       ...traceRef.current.snapshot(),
       ...serverMetricsRef.current,
+      ...pcmTransportDiagnosticMetrics(pcmSendGateRef.current),
       completion_class: commitDiagnosticRef.current.completionClass,
       adaptive_threshold_ms: commitDiagnosticRef.current.thresholdMs,
       commit_reason: commitDiagnosticRef.current.reason,
@@ -110,6 +125,14 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
       false_speech_starts: quality.falseSpeechStarts,
       reopened_turns: quality.reopenedTurns,
       interruptions: quality.interruptions,
+      last_real_speech_at_ms: turn.lastRealSpeechAtMs,
+      silence_duration_ms:
+        turn.silenceStartedAtMs === null
+          ? null
+          : Math.max(0, lastPcmTimestampMsRef.current - turn.silenceStartedAtMs),
+      transcript_change_after_speech_ms: turn.transcriptChangeAfterSpeechMs,
+      suspicious_silence_revision_count: turn.suspiciousSilenceRevisionCount,
+      transcript_delta_kind: turn.lastTranscriptDeltaKind,
       failure_stage: failureStage ?? null,
     });
   }
@@ -127,9 +150,12 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     activityRef.current = createActivityDetectorState(
       activityRef.current.noiseFloorRms,
     );
+    activityDiagnosticRef.current = createActivityDiagnosticState();
+    pcmSendGateRef.current = createPcmSendGateState();
     committedPrefixRef.current = '';
     awaitingCommittedPrefixRef.current = false;
     serverMetricsRef.current = {};
+    partialTranscriptRef.current = '';
     setPartialTranscript('');
     setProbableSpeechDuringPlayback(false);
   }
@@ -137,6 +163,23 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
   const outputRef = useRef<AudioOutputManager | null>(null);
   if (!outputRef.current) {
     outputRef.current = new AudioOutputManager({
+      beforePlayback: async ({ turnId, generationId, segmentId, queueLength }) => {
+        logAudioDiagnostic('duplex_mode_reapply_started', {
+          turn_id: turnId,
+          generation_id: generationId,
+          segment_id: segmentId,
+          queue_length: queueLength,
+        });
+        await preparePersistentDuplexPlayback();
+        logAudioDiagnostic('duplex_mode_reapplied', {
+          turn_id: turnId,
+          generation_id: generationId,
+          segment_id: segmentId,
+          queue_length: queueLength,
+          allows_recording: true,
+          route_preference: 'speaker',
+        });
+      },
       onPlaybackStarted: (turnId, generationId) => {
         if (!isCurrent(turnId, generationId)) return;
         traceRef.current.mark('playback_started');
@@ -241,6 +284,7 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     if (!token) return null;
     const client = new ScribeRealtimeClient(token, sampleRate, {
       onPartial: (text) => {
+        partialTranscriptRef.current = text;
         setPartialTranscript(text);
         traceRef.current.mark('first_stt_partial');
         if (text.trim() !== turnManagerRef.current.lastPartialTranscript) {
@@ -274,6 +318,7 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
         .replace(/\s+/g, ' ')
         .trim();
       setTranscript(committedPrefixRef.current);
+      partialTranscriptRef.current = '';
       setPartialTranscript('');
       return;
     }
@@ -301,6 +346,7 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     serverMetricsRef.current = {};
     setAssistantText('');
     setTranscript(fullTranscript);
+    partialTranscriptRef.current = '';
     setPartialTranscript('');
     transition('TRANSCRIPT_COMMITTED');
     traceRef.current.mark('llm_request_started', performance.now(), true);
@@ -353,13 +399,12 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
         turn_id: event.turn_id,
         generation_id: event.generation_id,
         segment_id: event.segment_id,
-        audio_byte_length: event.audio_byte_length ?? null,
       });
       logAudioDiagnostic('audio_url_resolved', {
         turn_id: event.turn_id,
         generation_id: event.generation_id,
         segment_id: event.segment_id,
-        audio_url: resolvedAudioUrl,
+        is_local_url: resolvedAudioUrl.startsWith('file:'),
       });
 
       let uri = resolvedAudioUrl;
@@ -412,7 +457,6 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     const targetSampleRate = scribeSampleRate(buffer.sampleRate);
     const scribePcm = normalizeScribePcm(buffer, targetSampleRate);
     const assistantIsPlaying = sessionStateRef.current === 'ASSISTANT_SPEAKING';
-    if (!assistantIsPlaying) ensureScribe(targetSampleRate)?.sendPcm(scribePcm);
 
     const activity = observePcmActivity(
       activityRef.current,
@@ -420,6 +464,38 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
       lastPcmTimestampMsRef.current,
     );
     activityRef.current = activity.state;
+    const diagnostic = observeActivityDiagnostic(
+      activityDiagnosticRef.current,
+      activity.activity,
+      lastPcmTimestampMsRef.current,
+    );
+    activityDiagnosticRef.current = diagnostic.state;
+    if (__DEV__ && diagnostic.shouldLog) {
+      console.info('[voice-v2:activity]', {
+        rms: Math.round(activity.rms * 1_000_000) / 1_000_000,
+        noise_floor_rms:
+          Math.round(activity.state.noiseFloorRms * 1_000_000) / 1_000_000,
+        speech_on_threshold:
+          Math.round(activity.speechOnThreshold * 1_000_000) / 1_000_000,
+        speech_off_threshold:
+          Math.round(activity.speechOffThreshold * 1_000_000) / 1_000_000,
+        activity: activity.activity,
+        is_speaking: activity.state.isSpeaking,
+      });
+    }
+    if (!assistantIsPlaying) {
+      const routed = routePcmFrame(pcmSendGateRef.current, {
+        activity: activity.activity,
+        timestampMs: lastPcmTimestampMsRef.current,
+        sampleRate: targetSampleRate,
+        pcm: scribePcm,
+      });
+      pcmSendGateRef.current = routed.state;
+      if (routed.chunksToSend.length > 0) {
+        const scribe = ensureScribe(targetSampleRate);
+        for (const chunk of routed.chunksToSend) scribe?.sendPcm(chunk);
+      }
+    }
     if (
       activity.activity === 'SPEECH_STARTED' &&
       !assistantIsPlaying &&
@@ -454,7 +530,7 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     const observed = observeTurn(turnManagerRef.current, {
       audioActivity: activity.activity,
       timestampMs: turnTimestampMs,
-      partialTranscript,
+      partialTranscript: partialTranscriptRef.current,
       assistantAudioStarted: outputRef.current?.isPlaybackStarted(),
     });
     turnManagerRef.current = observed.state;
@@ -470,6 +546,8 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     setError('');
     setProbableSpeechDuringPlayback(false);
     traceRef.current = new VoiceV2LatencyTrace();
+    activityDiagnosticRef.current = createActivityDiagnosticState();
+    pcmSendGateRef.current = createPcmSendGateState();
     transition('START');
     try {
       const backend = new BackendVoiceClient(handleServerEvent, fail);
@@ -551,11 +629,14 @@ export function useVoiceSessionV2(personaId: VoicePersonaId) {
     backendRef.current = null;
     turnManagerRef.current = createTurnManagerState();
     activityRef.current = createActivityDetectorState();
+    activityDiagnosticRef.current = createActivityDiagnosticState();
+    pcmSendGateRef.current = createPcmSendGateState();
     committedPrefixRef.current = '';
     awaitingCommittedPrefixRef.current = false;
     serverMetricsRef.current = {};
     sessionStateRef.current = 'IDLE';
     setSessionState('IDLE');
+    partialTranscriptRef.current = '';
     setPartialTranscript('');
     setProbableSpeechDuringPlayback(false);
   }

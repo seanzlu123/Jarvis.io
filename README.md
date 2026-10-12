@@ -181,6 +181,11 @@ does not expose `useAudioStream` PCM capture. V2 requests mono int16 at 16 kHz,
 uses the actual rate/channel count returned by Expo, downmixes if necessary, and
 connects the phone directly to Scribe v2 Realtime with a backend-minted 15-minute
 single-use token. The permanent ElevenLabs key never enters the app bundle.
+Local audio activity now gates that PCM transport: confirmed silence receives a
+240 ms tail and then stops reaching Scribe, while a bounded 200 ms pre-roll
+protects resumed speech. Transcript revisions get a finite refinement window,
+so speculative append-growth during confirmed silence cannot postpone the
+audio-authoritative endpoint indefinitely.
 
 The backend `/voice/v2` WebSocket streams GPT-6 Luna text deltas, chunks them into
 speech phrases, and starts ElevenLabs Flash v2.5 WebSocket synthesis while later
@@ -190,10 +195,12 @@ MP3 phrases through Expo Audio. Each completed phrase travels on the existing V2
 WebSocket as base64, is written to a short-lived local cache file, and is deleted
 after playback; the process-local HTTPS segment URL remains a compatibility
 fallback for older clients. On iOS, V2 restores the shared audio session to
-record-and-play speaker mode after Expo starts persistent PCM capture. Turn and
-generation IDs make late text/audio events harmless after Stop, continuation
-recovery, or cancellation, and a bounded playback-start timeout prevents silent
-stalls.
+record-and-play speaker mode after Expo starts persistent PCM capture and before
+every completed phrase is handed to a fresh native player. The manager awaits
+that preparation and rechecks the existing turn/generation lifecycle before it
+constructs or plays anything. Stop or supersession during preparation therefore
+cannot start stale audio, while the persistent microphone remains active. A
+bounded playback-start timeout still prevents silent stalls.
 
 Automatic activity-based interruption during assistant playback is deliberately
 off because activity detection is not speaker verification. An explicit
