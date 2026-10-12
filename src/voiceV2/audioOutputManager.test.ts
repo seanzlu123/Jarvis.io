@@ -9,6 +9,7 @@ function fakePlayer() {
     error?: string | null;
     isBuffering?: boolean;
     isLoaded?: boolean;
+    currentTime?: number;
   };
   let listener: ((status: FakeStatus) => void) | undefined;
   return {
@@ -43,6 +44,24 @@ async function flushPlaybackPreparation() {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('output progress deadlines',()=>{
+  it('fails a stalled player after start even when playing status repeats',async()=>{
+    vi.useFakeTimers();const player=fakePlayer(),error=vi.fn(),cleanup=vi.fn();
+    const manager=new AudioOutputManager({onPlaybackStarted:vi.fn(),onTurnPlaybackComplete:vi.fn(),onError:error},()=>player,4000,false);
+    manager.beginTurn(1,1);manager.enqueue({turnId:1,generationId:1,segmentId:1,uri:'fixture',cleanup});
+    player.emit({playing:true,didJustFinish:false,currentTime:0});
+    await vi.advanceTimersByTimeAsync(3000);player.emit({playing:true,didJustFinish:false,currentTime:0});
+    await vi.advanceTimersByTimeAsync(2001);expect(error).toHaveBeenCalledTimes(1);expect(player.remove).toHaveBeenCalledOnce();expect(cleanup).toHaveBeenCalledOnce();
+  });
+  it('bounds a preparation that never resolves and ignores its late completion',async()=>{
+    vi.useFakeTimers();const gate=deferred(),error=vi.fn(),factory=vi.fn(()=>fakePlayer());
+    const manager=new AudioOutputManager({beforePlayback:()=>gate.promise,onPlaybackStarted:vi.fn(),onTurnPlaybackComplete:vi.fn(),onError:error},factory,4000,false);
+    manager.beginTurn(1,1);manager.enqueue({turnId:1,generationId:1,segmentId:1,uri:'fixture'});
+    await vi.advanceTimersByTimeAsync(5001);expect(error).toHaveBeenCalledOnce();expect(factory).not.toHaveBeenCalled();
+    gate.resolve();await flushPlaybackPreparation();expect(factory).not.toHaveBeenCalled();
+  });
 });
 
 describe('AudioOutputManager', () => {

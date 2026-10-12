@@ -16,6 +16,13 @@ def openai_client(reply: str = "OpenAI reply"):
     create = Mock(return_value=SimpleNamespace(output_text=reply))
     return SimpleNamespace(responses=SimpleNamespace(create=create)), create
 
+def test_legacy_provider_clients_have_explicit_network_deadlines(monkeypatch):
+    monkeypatch.setenv('GEMINI_API_KEY','test-only-key');monkeypatch.setattr(llm,'_gemini_client',None)
+    gemini=Mock();monkeypatch.setattr(llm.genai,'Client',gemini);llm._get_gemini_client()
+    gemini.assert_called_once_with(api_key='test-only-key',http_options={'timeout':12000})
+    monkeypatch.setattr(llm,'_openai_client',None);openai=Mock();monkeypatch.setattr(llm,'OpenAI',openai);llm._get_openai_client()
+    openai.assert_called_once_with(api_key='test-only-not-a-real-key',timeout=12.0,max_retries=0)
+
 
 def test_gemini_is_default_and_preserves_structured_history(monkeypatch):
     monkeypatch.delenv("JARVIS_LLM_PROVIDER", raising=False)

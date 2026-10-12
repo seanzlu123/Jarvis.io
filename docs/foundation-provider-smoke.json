@@ -1,0 +1,91 @@
+{
+  "method": "capped provider/protocol smoke; simulated sink; no percentile inference; not controlled model A/B",
+  "physical_verified": false,
+  "rows": [
+    {
+      "case": "fixture_tts_pcm",
+      "first_chunk_ms": 436.8,
+      "complete_ms": 678.7,
+      "audio_bytes": 142664
+    },
+    {
+      "case": "normal_counting_continuous",
+      "audio_scale": 1,
+      "first_partial_ms": 2537.3,
+      "timestamped_finals": 1,
+      "counting_matches_exactly": false,
+      "extra_or_missing_numbers": true,
+      "last_input_chunk_ms": 3442.8,
+      "first_final_ms": 3943.6,
+      "total_ms": 8976.3,
+      "events": [
+        "partial_transcript",
+        "partial_transcript",
+        "partial_transcript",
+        "committed_transcript",
+        "committed_transcript_with_timestamps",
+        "partial_transcript",
+        "partial_transcript",
+        "partial_transcript"
+      ]
+    },
+    {
+      "case": "quiet_counting_continuous",
+      "audio_scale": 0.12,
+      "first_partial_ms": 2490.8,
+      "timestamped_finals": 1,
+      "counting_matches_exactly": false,
+      "extra_or_missing_numbers": true,
+      "last_input_chunk_ms": 3460.5,
+      "first_final_ms": 4100.7,
+      "total_ms": 9191.3,
+      "events": [
+        "partial_transcript",
+        "partial_transcript",
+        "partial_transcript",
+        "committed_transcript",
+        "committed_transcript_with_timestamps",
+        "partial_transcript",
+        "partial_transcript",
+        "partial_transcript"
+      ]
+    },
+    {
+      "case": "server_completed_mp3",
+      "first_text_ms": 2453.9,
+      "first_audio_available_ms": 2905.2,
+      "total_ms": 2905.3,
+      "chunks": 1,
+      "terminal": "done",
+      "stages": [
+        "backend_turn_received",
+        "model_request_started",
+        "model_first_delta",
+        "speakable_text",
+        "tts_request_started",
+        "tts_provider_first_byte",
+        "audio_sent"
+      ],
+      "native_playback": false,
+      "acoustic_ttfa_ms": null
+    },
+    {
+      "case": "server_pcm_24000",
+      "first_text_ms": 1159.7,
+      "first_audio_available_ms": 1402.9,
+      "total_ms": 1447.7,
+      "chunks": 43,
+      "terminal": "done",
+      "stages": [
+        "backend_turn_received",
+        "model_request_started",
+        "tts_connected",
+        "model_first_delta",
+        "speakable_text",
+        "audio_sent"
+      ],
+      "native_playback": false,
+      "acoustic_ttfa_ms": null
+    }
+  ]
+}

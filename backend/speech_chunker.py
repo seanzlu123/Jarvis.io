@@ -43,6 +43,18 @@ class SpeechPhraseChunker:
         self.emitted += 1
         return [final]
 
+    def flush_waited(self, seconds: float) -> list[str]:
+        """Time-based escape hatch, preserving a useful multi-word boundary."""
+        if seconds < .25 or len(self.buffer.strip()) < 24:
+            return []
+        boundary = self.buffer.rfind(" ")
+        if boundary < 18 or len(self.buffer[:boundary].split()) < 4:
+            return []
+        phrase = self.buffer[:boundary].strip()
+        self.buffer = self.buffer[boundary:].lstrip()
+        self.emitted += 1
+        return [phrase]
+
     def _boundary(self) -> int | None:
         target = self.first_target_chars if self.emitted == 0 else self.later_target_chars
         for index, character in enumerate(self.buffer):

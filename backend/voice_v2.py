@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Response, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
@@ -28,6 +28,7 @@ from streaming_tts import (
     synthesize_phrase_streaming,
 )
 from voice_personas import VoicePersonaId
+from auth import authenticate_socket, charge, work_slot
 
 router = APIRouter()
 logger = logging.getLogger("jarvis.voice_v2.audio")
@@ -99,6 +100,7 @@ client_event_adapter = TypeAdapter(ClientEvent)
 class VoiceSession:
     session_id: str
     persona_id: VoicePersonaId
+    principal: str = ""
     active_turn_id: int = 0
     active_generation_id: int = 0
     active_task: asyncio.Task[None] | None = None
@@ -167,6 +169,29 @@ async def _cancel_active(
         )
 
 
+async def _supervised_deltas(source, worker):
+    """Compatibility protocol also observes sibling failure while awaiting tokens."""
+    pending = None
+    try:
+        while True:
+            pending = asyncio.create_task(anext(source))
+            done, _ = await asyncio.wait({pending, worker}, timeout=12, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                raise LLMProviderError("Model progress deadline exceeded.")
+            if worker in done:
+                worker.result()
+                raise StreamingTTSError("TTS ended before model completion.")
+            try:
+                yield pending.result()
+            except StopAsyncIteration:
+                return
+    finally:
+        if pending:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await source.aclose()
+
+
 async def _generate_turn(
     websocket: WebSocket,
     session: VoiceSession,
@@ -181,7 +206,7 @@ async def _generate_turn(
     tts_provider_first_byte_ms: float | None = None
     response_chars = 0
     chunker = SpeechPhraseChunker()
-    phrase_queue: asyncio.Queue[str | None] = asyncio.Queue()
+    phrase_queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
     segment_count = 0
 
     async def tts_worker() -> None:
@@ -200,7 +225,8 @@ async def _generate_turn(
                 next_segment_id=segment_count + 1,
                 phrase_chars=len(phrase),
             )
-            streamed = await synthesize_phrase_streaming(phrase, session.persona_id)
+            async with asyncio.timeout(12):
+                streamed = await synthesize_phrase_streaming(phrase, session.persona_id)
             if tts_first_audio_ms is None:
                 tts_first_audio_ms = _milliseconds_since(turn_started)
                 tts_provider_first_byte_ms = round(streamed.first_byte_ms, 1)
@@ -212,6 +238,8 @@ async def _generate_turn(
                 provider_first_byte_ms=round(streamed.first_byte_ms, 1),
             )
             segment_count += 1
+            if segment_count > 64 or sum(map(len, session.segments.values())) + len(streamed.audio) > 4 * 1024 * 1024:
+                raise StreamingTTSError("Audio bound exceeded.")
             session.segments[(event.turn_id, segment_count)] = streamed.audio
             _log_audio(
                 "segment_stored",
@@ -271,10 +299,14 @@ async def _generate_turn(
             }
         )
 
-        async for delta in stream_openai_reply(messages, "voice"):
+        async for delta in _supervised_deltas(stream_openai_reply(messages, "voice"), worker):
             if llm_first_delta_ms is None:
                 llm_first_delta_ms = _milliseconds_since(llm_started)
             response_chars += len(delta)
+            if worker.done():
+                worker.result()  # Observe a failed sibling even before LLM EOF.
+            if response_chars > 10000:
+                raise LLMProviderError("Response bound exceeded.")
             await websocket.send_json(
                 {
                     "type": "assistant.text.delta",
@@ -413,7 +445,7 @@ async def create_scribe_token():
 
 
 @router.get("/voice/v2/audio/{session_id}/{turn_id}/{segment_id}")
-def get_audio_segment(session_id: str, turn_id: int, segment_id: int):
+def get_audio_segment(session_id: str, turn_id: int, segment_id: int, request: Request):
     _log_audio(
         "audio_get_requested",
         session_id=session_id,
@@ -421,7 +453,7 @@ def get_audio_segment(session_id: str, turn_id: int, segment_id: int):
         segment_id=segment_id,
     )
     session = _sessions.get(session_id)
-    audio = session.segments.get((turn_id, segment_id)) if session else None
+    audio = session.segments.get((turn_id, segment_id)) if session and session.principal == request.state.principal else None
     if audio is None:
         _log_audio(
             "audio_get_404",
@@ -446,117 +478,137 @@ def get_audio_segment(session_id: str, turn_id: int, segment_id: int):
 
 @router.websocket("/voice/v2")
 async def voice_v2(websocket: WebSocket):
-    await websocket.accept()
-    session: VoiceSession | None = None
     try:
-        while True:
-            raw_event = await websocket.receive_json()
+        principal = await authenticate_socket(websocket)
+    except HTTPException:
+        return
+    connected_at = perf_counter()
+    try:
+        async with work_slot(principal, 1):
+            session: VoiceSession | None = None
             try:
-                event = client_event_adapter.validate_python(raw_event)
-            except ValidationError:
-                await _send_error(
-                    websocket,
-                    "invalid_event",
-                    "The Voice V2 event was invalid.",
-                    recoverable=True,
-                )
-                continue
+                while True:
+                    remaining = min(1200 - (perf_counter() - connected_at), websocket.state.auth_expires - __import__('time').time())
+                    if remaining <= 0:
+                        await websocket.close(code=1008)
+                        return
+                    raw = await asyncio.wait_for(websocket.receive_text(), min(100, remaining))
+                    if len(raw.encode()) > 65536:
+                        await websocket.close(code=1009)
+                        return
+                    raw_event = __import__('json').loads(raw)
+                    try:
+                        event = client_event_adapter.validate_python(raw_event)
+                    except ValidationError:
+                        await _send_error(
+                            websocket,
+                            "invalid_event",
+                            "The Voice V2 event was invalid.",
+                            recoverable=True,
+                        )
+                        continue
 
-            if isinstance(event, SessionStart):
+                    if isinstance(event, SessionStart):
+                        if session is not None:
+                            await _send_error(
+                                websocket,
+                                "session_already_started",
+                                "This Voice V2 session is already started.",
+                                recoverable=True,
+                            )
+                            continue
+                        try:
+                            v2_model()
+                        except LLMConfigurationError:
+                            await _send_error(
+                                websocket,
+                                "voice_provider_not_configured",
+                                "Jarvis Voice V2 is not fully configured on this server.",
+                                recoverable=False,
+                            )
+                            continue
+                        session = VoiceSession(uuid4().hex, event.persona_id, principal=principal)
+                        _sessions[session.session_id] = session
+                        await websocket.send_json(
+                            {
+                                "type": "session.ready",
+                                "session_id": session.session_id,
+                                "protocol_version": 2,
+                                "playback_strategy": "completed_phrase_segments",
+                            }
+                        )
+                        continue
+
+                    if session is None:
+                        await _send_error(
+                            websocket,
+                            "session_not_started",
+                            "Start the Voice V2 session first.",
+                            recoverable=True,
+                        )
+                        continue
+
+                    if isinstance(event, UserTurn):
+                        charge(principal)
+                        if (
+                            event.turn_id <= session.active_turn_id
+                            or event.generation_id <= session.active_generation_id
+                        ):
+                            await _send_error(
+                                websocket,
+                                "stale_turn",
+                                "The Voice V2 turn is stale.",
+                                recoverable=True,
+                            )
+                            continue
+                        await _cancel_active(
+                            session,
+                            websocket,
+                            notify=False,
+                            reason="superseded",
+                        )
+                        session.active_turn_id = event.turn_id
+                        session.active_generation_id = event.generation_id
+                        session.active_task = asyncio.create_task(
+                            _generate_turn(websocket, session, event)
+                        )
+                        continue
+
+                    if isinstance(event, CancelTurn):
+                        if (
+                            event.turn_id == session.active_turn_id
+                            and event.generation_id == session.active_generation_id
+                        ):
+                            await _cancel_active(
+                                session,
+                                websocket,
+                                notify=True,
+                                reason=event.reason,
+                            )
+                        continue
+
+                    if isinstance(event, SessionStop):
+                        await _cancel_active(
+                            session,
+                            websocket,
+                            notify=False,
+                            reason="stop",
+                        )
+                        await websocket.close(code=1000)
+                        return
+            except (WebSocketDisconnect, TimeoutError):
+                pass
+            finally:
                 if session is not None:
-                    await _send_error(
-                        websocket,
-                        "session_already_started",
-                        "This Voice V2 session is already started.",
-                        recoverable=True,
-                    )
-                    continue
-                try:
-                    v2_model()
-                except LLMConfigurationError:
-                    await _send_error(
-                        websocket,
-                        "voice_provider_not_configured",
-                        "Jarvis Voice V2 is not fully configured on this server.",
-                        recoverable=False,
-                    )
-                    continue
-                session = VoiceSession(uuid4().hex, event.persona_id)
-                _sessions[session.session_id] = session
-                await websocket.send_json(
-                    {
-                        "type": "session.ready",
-                        "session_id": session.session_id,
-                        "protocol_version": 2,
-                        "playback_strategy": "completed_phrase_segments",
-                    }
-                )
-                continue
-
-            if session is None:
-                await _send_error(
-                    websocket,
-                    "session_not_started",
-                    "Start the Voice V2 session first.",
-                    recoverable=True,
-                )
-                continue
-
-            if isinstance(event, UserTurn):
-                if (
-                    event.turn_id <= session.active_turn_id
-                    or event.generation_id <= session.active_generation_id
-                ):
-                    await _send_error(
-                        websocket,
-                        "stale_turn",
-                        "The Voice V2 turn is stale.",
-                        recoverable=True,
-                    )
-                    continue
-                await _cancel_active(
-                    session,
-                    websocket,
-                    notify=False,
-                    reason="superseded",
-                )
-                session.active_turn_id = event.turn_id
-                session.active_generation_id = event.generation_id
-                session.active_task = asyncio.create_task(
-                    _generate_turn(websocket, session, event)
-                )
-                continue
-
-            if isinstance(event, CancelTurn):
-                if (
-                    event.turn_id == session.active_turn_id
-                    and event.generation_id == session.active_generation_id
-                ):
                     await _cancel_active(
                         session,
                         websocket,
-                        notify=True,
-                        reason=event.reason,
+                        notify=False,
+                        reason="stop",
                     )
-                continue
-
-            if isinstance(event, SessionStop):
-                await _cancel_active(
-                    session,
-                    websocket,
-                    notify=False,
-                    reason="stop",
-                )
-                await websocket.close(code=1000)
-                return
-    except WebSocketDisconnect:
-        pass
-    finally:
-        if session is not None:
-            await _cancel_active(
-                session,
-                websocket,
-                notify=False,
-                reason="stop",
-            )
-            _sessions.pop(session.session_id, None)
+                    _sessions.pop(session.session_id, None)
+    except HTTPException:
+        try:
+            await websocket.close(code=1008)
+        except Exception:
+            pass

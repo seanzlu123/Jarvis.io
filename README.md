@@ -1,5 +1,17 @@
 # Jarvis.io
 
+## Foundation implementation
+
+The opt-in `EXPO_PUBLIC_VOICE_ENGINE=v2` now opens the product conversation UI and
+uses the repaired foundation controller with protocol `/voice/v3`. V1 remains the
+default rollback until physical acceptance. All paid routes require private
+testing authentication. Follow the [final checkpoint audit](docs/foundation-release-audit.md),
+[implementation report](docs/foundation-implementation.md),
+[operator and architecture notes](docs/foundation-technical-notes.md), and
+[device acceptance checklist](docs/foundation-acceptance.md) for setup and rollout.
+The native capture patch requires a rebuilt app; the progressive Swift output
+experiment is excluded from normal builds and has not been compiled here.
+
 Jarvis.io is an Expo/React Native client with a FastAPI backend. A typed or
 transcribed prompt flows through the backend's configurable LLM boundary, then
 through the TTS route to generate and play Jarvis speech.
@@ -8,7 +20,7 @@ through the TTS route to generate and play Jarvis speech.
 
 ### Prerequisites
 
-- Node.js and npm
+- Node.js 22.13.x or newer and npm (Expo SDK 57)
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
 - Gemini or OpenAI credentials, plus ElevenLabs API credentials
@@ -18,14 +30,14 @@ through the TTS route to generate and play Jarvis speech.
 From the repository root:
 
 ```powershell
-npm.cmd install
+npm.cmd ci
 ```
 
 In a second terminal, install the backend environment:
 
 ```powershell
 cd backend
-uv sync
+uv sync --frozen
 ```
 
 ### 2. Configure backend secrets
@@ -54,6 +66,10 @@ Use a saved/design voice you control. Jarvis does not require voice cloning.
 
 ### 3. Start the backend
 
+First configure a new private-testing signing key and enroll the device using the
+[offline operator procedure](docs/foundation-technical-notes.md#private-access-setup).
+Missing auth configuration fails closed; anonymous `/health` remains available.
+
 From `backend/`:
 
 ```powershell
@@ -80,10 +96,11 @@ All frontend backend calls use `src/apiConfig.ts`, which reads
 falls back to `http://127.0.0.1:8000`. Native and production builds require an
 explicit value and fail clearly if it is missing. An explicitly empty or malformed
 value fails on every platform; it never silently falls back. Trailing slashes are
-removed. Both HTTP and HTTPS are accepted; configuration does not rewrite the scheme.
+removed. Development accepts HTTP and HTTPS without rewriting the scheme.
+Release requires HTTPS outside local loopback browser checks.
 
-The root `.env.example` contains only this public URL setting. For a local
-override, copy it to a root `.env.local` (already ignored by Git). Never copy
+Set the public URL and foundation flags using the [operator notes](docs/foundation-technical-notes.md#installation-and-rollout).
+Local overrides belong in a root `.env.local` (already ignored by Git). Never copy
 `backend/.env` or provider keys into frontend environment files: `EXPO_PUBLIC_`
 values are embedded in the app and are not secrets.
 
@@ -111,7 +128,7 @@ ATS settings and Local Network permission if LAN access remains blocked.
 For production, explicitly configure an HTTPS API URL such as
 `https://api.example.com`; never rely on the development web fallback.
 
-## Verify text-to-speech
+## Verify V1 rollback text-to-speech
 
 1. Enter a short prompt and press **Send message**.
 2. Confirm Gemini text appears in the app.
@@ -134,7 +151,7 @@ npm.cmd test -- --run
 Backend, from `backend/`:
 
 ```powershell
-uv run pytest
+uv run python -m pytest -q
 ```
 
 Run the small live LLM-stage benchmark from `backend/` with:
@@ -169,6 +186,9 @@ The FastAPI route and Expo playback flow only depend on the general contract:
 text in, MP3 bytes out.
 
 ## Voice Session V2
+
+The following describes the historical compatibility path. The current foundation
+uses continuous provider VAD and `/voice/v3`; see the final audit linked above.
 
 V1 remains the default and is selected independently from V2:
 

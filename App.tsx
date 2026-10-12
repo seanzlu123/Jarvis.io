@@ -50,6 +50,8 @@ import { API_BASE_URL } from './src/apiConfig';
 import { createConversationMemory } from './src/conversationMemory';
 import { VOICE_ENGINE } from './src/voiceEngine';
 import { VoiceV2App } from './src/voiceV2/VoiceV2App';
+import { PrivateAccessGate } from './src/PrivateAccessGate';
+import { authenticatedFetch } from './src/privateAccess';
 
 const AUDIO_METER_POLL_INTERVAL_MS = 100;
 const END_OF_TURN_SILENCE_MS = 1_200;
@@ -819,7 +821,7 @@ function VoiceSessionV1App() {
       trace?.stage('llm');
       trace?.mark('llm_request_started');
       // Typed messages and STT transcripts share one provider-neutral request path.
-      const chatResponse = await fetch(`${API_BASE_URL}/chat`, {
+      const chatResponse = await authenticatedFetch(`${API_BASE_URL}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...trace?.headers() },
         body: JSON.stringify({
@@ -856,7 +858,7 @@ function VoiceSessionV1App() {
 
       trace?.stage('tts');
       trace?.mark('tts_request_started');
-      const ttsResponse = await fetch(`${API_BASE_URL}/tts`, {
+      const ttsResponse = await authenticatedFetch(`${API_BASE_URL}/tts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...trace?.headers() },
         body: JSON.stringify({ text: chatData.response, persona_id: personaId }),
@@ -1310,5 +1312,5 @@ const styles = StyleSheet.create({
 });
 
 export default function App() {
-  return VOICE_ENGINE === 'v2' ? <VoiceV2App /> : <VoiceSessionV1App />;
+  return <PrivateAccessGate preserveConversation={VOICE_ENGINE === 'v2'}>{VOICE_ENGINE === 'v2' ? <VoiceV2App /> : <VoiceSessionV1App />}</PrivateAccessGate>;
 }

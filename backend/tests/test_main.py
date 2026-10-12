@@ -11,7 +11,7 @@ os.environ["GEMINI_API_KEY"] = "fake-key"
 # Allow this test module to import backend/main.py when Pytest runs from tests/.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from fastapi.testclient import TestClient
+from test_support import AuthenticatedTestClient as TestClient
 import httpx
 import pytest
 
@@ -163,7 +163,7 @@ def test_chat_allows_cors_preflight_from_the_web_app():
 
     # The CORS middleware must allow the browser to send the real POST afterward.
     assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == "*"
+    assert response.headers["access-control-allow-origin"] == "http://localhost:8081"
     assert "POST" in response.headers["access-control-allow-methods"]
 
 

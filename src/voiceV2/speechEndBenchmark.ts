@@ -66,7 +66,6 @@ for (let timestampMs = 200; timestampMs <= 3_000; timestampMs += 100) {
     timestampMs,
     activity: timestampMs === 200 ? 'SILENCE_STARTED' : 'SILENCE_CONTINUES',
     oldTranscript,
-    gatedTranscript: timestampMs <= 400 ? oldTranscript : `${countingPrefix} 11 12`,
   });
 }
 
@@ -144,8 +143,9 @@ function simulate(
         pcm: pcmFrame,
       }).state;
     }
-    const transcript =
-      mode === 'new_gated' ? frame.gatedTranscript ?? frame.oldTranscript : frame.oldTranscript;
+    // Controlled legacy policy comparison: identical transcripts and endpoint
+    // policy in both variants. This cannot establish provider hallucination rates.
+    const transcript = frame.oldTranscript;
     const observed = observeTurn(
       turn,
       {
@@ -153,9 +153,7 @@ function simulate(
         timestampMs: frame.timestampMs,
         partialTranscript: transcript,
       },
-      mode === 'old_ungated'
-        ? { ...DEFAULT_TURN_MANAGER_CONFIG, transcriptRevisionGraceMs: Number.POSITIVE_INFINITY }
-        : DEFAULT_TURN_MANAGER_CONFIG,
+      DEFAULT_TURN_MANAGER_CONFIG,
     );
     turn = observed.state;
     if (observed.actions.some((action) => action.type === 'COMMIT_TURN')) {

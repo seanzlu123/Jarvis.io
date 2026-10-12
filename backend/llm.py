@@ -55,7 +55,7 @@ def _get_gemini_client():
     if not api_key:
         raise LLMConfigurationError("Gemini API key is missing.")
     if _gemini_client is None:
-        _gemini_client = genai.Client(api_key=api_key)
+        _gemini_client = genai.Client(api_key=api_key, http_options={"timeout": 12000})
     return _gemini_client
 
 
@@ -65,7 +65,7 @@ def _get_openai_client() -> OpenAI:
     if not api_key:
         raise LLMConfigurationError("OpenAI API key is missing.")
     if _openai_client is None:
-        _openai_client = OpenAI(api_key=api_key)
+        _openai_client = OpenAI(api_key=api_key, timeout=12.0, max_retries=0)
     return _openai_client
 
 
@@ -75,7 +75,7 @@ def _get_async_openai_client() -> AsyncOpenAI:
     if not api_key:
         raise LLMConfigurationError("OpenAI API key is missing.")
     if _async_openai_client is None:
-        _async_openai_client = AsyncOpenAI(api_key=api_key)
+        _async_openai_client = AsyncOpenAI(api_key=api_key, timeout=12.0, max_retries=0)
     return _async_openai_client
 
 

@@ -7,9 +7,10 @@
     "@react-native-async-storage/async-storage": "2.2.0",
     "expo": "~57.0.22",
     "expo-asset": "~57.0.18",
-    "expo-audio": "~57.0.5",
+    "expo-audio": "57.0.5",
     "expo-file-system": "~57.0.7",
     "expo-linear-gradient": "~57.0.2",
+    "expo-secure-store": "57.0.4",
     "expo-status-bar": "~57.0.1",
     "react": "19.2.3",
     "react-dom": "19.2.3",
@@ -29,7 +30,18 @@
     "test:voice-lab": "node scripts/check-voice-lab.cjs",
     "android": "expo start --android",
     "ios": "expo start --ios",
-    "web": "expo start --web"
+    "web": "expo start --web",
+    "check:foundation:web": "node scripts/export-foundation-web.cjs --check",
+    "check:native:patch": "node scripts/apply-native-patch.cjs --check",
+    "build:foundation:metadata": "node scripts/write-foundation-build-info.cjs",
+    "postinstall": "node scripts/apply-native-patch.cjs"
   },
-  "private": true
+  "private": true,
+  "expo": {
+    "autolinking": {
+      "exclude": [
+        "jarvis-audio"
+      ]
+    }
+  }
 }

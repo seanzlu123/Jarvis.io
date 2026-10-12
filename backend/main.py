@@ -1,5 +1,6 @@
 from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from dotenv import load_dotenv
 from typing import Literal
@@ -11,6 +12,8 @@ from response_policy import ChatMode
 from latency import ProviderTimingMiddleware, provider_span
 from llm import ChatMessage, LLMConfigurationError, LLMProviderError, generate_reply
 from voice_v2 import router as voice_v2_router
+from voice_v3 import router as voice_v3_router
+from auth import PrivateAccessMiddleware, origins, enroll
 
 #Load environment variables from .env file
 load_dotenv()
@@ -18,12 +21,14 @@ load_dotenv()
 # Create the Jarvis backend application object.
 app = FastAPI()
 app.include_router(voice_v2_router)
+app.include_router(voice_v3_router)
 app.add_middleware(ProviderTimingMiddleware)
+app.add_middleware(PrivateAccessMiddleware)
 
 # Allow the local Expo web app to call this development backend.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=origins(),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -34,6 +39,16 @@ app.add_middleware(
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+class EnrollmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=1, max_length=3500)
+
+
+@app.post("/auth/enroll")
+def private_enrollment(request: EnrollmentRequest):
+    return JSONResponse(enroll(request.code), headers={"Cache-Control": "no-store"})
 
 
 MAX_HISTORY_MESSAGES = 12
@@ -90,6 +105,8 @@ def chat(request: ChatRequest):
 
         with provider_span("llm"):
             reply = generate_reply(messages, request.mode)
+        if len(reply) > 10000:
+            raise LLMProviderError("Response bound exceeded.")
 
         # Keep the existing frontend response contract unchanged.
         return {"response": reply}
@@ -129,7 +146,7 @@ def stt(file: UploadFile = File(...)):
     """Transcribe one recorded utterance and return the provider-neutral result."""
     try:
         transcript = transcribe_speech(
-            file.file.read(),
+            file.file.read(3 * 1024 * 1024 + 1),
             file.filename or "recording",
             file.content_type or "application/octet-stream",
         )

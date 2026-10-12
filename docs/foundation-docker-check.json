@@ -1,0 +1,14 @@
+{
+  "image": "jarvis-foundation:local",
+  "checks": {
+    "health": 200,
+    "unauthorized_/chat": 401,
+    "unauthorized_/tts": 401,
+    "unauthorized_/stt": 401,
+    "unauthorized_/voice/v2/scribe-token": 401,
+    "authenticated_without_provider": 503,
+    "no_baked_env": true
+  },
+  "provider_calls": 0,
+  "deployed": false
+}

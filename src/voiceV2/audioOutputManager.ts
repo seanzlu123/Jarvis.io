@@ -1,4 +1,5 @@
 import { createAudioPlayer, type AudioPlayer } from 'expo-audio';
+import { bounded, deadlines } from './foundationConfig';
 
 type ManagedPlayer = Pick<
   AudioPlayer,
@@ -23,6 +24,7 @@ export type AudioPlaybackPreparation = Pick<
 export type AudioOutputFailureStage =
   | 'playback_initialization'
   | 'playback_start_timeout'
+  | 'playback_progress_timeout'
   | 'playback_status_error';
 
 type OutputCallbacks = {
@@ -30,6 +32,7 @@ type OutputCallbacks = {
   onPlaybackStarted: (turnId: number, generationId: number) => void;
   onTurnPlaybackComplete: (turnId: number, generationId: number) => void;
   onError: (message: string, failureStage: AudioOutputFailureStage) => void;
+  onObservation?: (turnId: number, generationId: number, stage: string) => void;
 };
 
 type PlayerFactory = (uri: string) => ManagedPlayer;
@@ -48,6 +51,7 @@ export class AudioOutputManager {
   private player: ManagedPlayer | null = null;
   private activeSegment: Segment | null = null;
   private playbackStartTimer: ReturnType<typeof setTimeout> | null = null;
+  private playbackProgressTimer: ReturnType<typeof setTimeout> | null = null;
   private serverDone = false;
   private playbackStarted = false;
   private lifecycle = 0;
@@ -58,6 +62,7 @@ export class AudioOutputManager {
       createAudioPlayer(uri, {
         downloadFirst: /^https?:\/\//.test(uri),
         updateInterval: 250,
+        keepAudioSessionActive: true,
       }),
     private readonly playbackStartTimeoutMs = DEFAULT_PLAYBACK_START_TIMEOUT_MS,
     private readonly diagnosticsEnabled = developmentDiagnosticsEnabled(),
@@ -101,6 +106,7 @@ export class AudioOutputManager {
     const queueLength = this.queue.length + (this.preparingSegment ? 1 : 0);
     this.lifecycle += 1;
     this.clearPlaybackStartTimer();
+    this.clearPlaybackProgressTimer();
     this.queueAndCleanupRemaining();
     const preparingSegment = this.preparingSegment;
     this.preparingSegment = null;
@@ -157,7 +163,7 @@ export class AudioOutputManager {
       this.startPreparedSegment(segment, lifecycle);
       return;
     }
-    void preparation.then(
+    void bounded(preparation, deadlines.preparation, 'audio_preparation_timeout').then(
       () => this.startPreparedSegment(segment, lifecycle),
       () => this.failPreparation(segment, lifecycle),
     );
@@ -181,9 +187,12 @@ export class AudioOutputManager {
 
   private startPlayer(segment: Segment, lifecycle: number) {
     let firstStatusReceived = false;
+    let loadedObserved = false;
     let segmentPlaybackStarted = false;
+    let progressPosition = -1;
     try {
       const player = this.createPlayer(segment.uri);
+      this.callbacks.onObservation?.(segment.turnId, segment.generationId, 'player_constructed');
       this.player = player;
       this.activeSegment = segment;
       this.log('player_constructed', {
@@ -223,8 +232,17 @@ export class AudioOutputManager {
           );
           return;
         }
+        if (status.isLoaded && !loadedObserved) {
+          loadedObserved = true;
+          this.callbacks.onObservation?.(segment.turnId, segment.generationId, 'player_loaded');
+        }
+        if (typeof status.currentTime === 'number' && status.currentTime > progressPosition) {
+          progressPosition = status.currentTime;
+          if (segmentPlaybackStarted) this.armPlaybackProgressTimer(player, segment, lifecycle);
+        }
         if (status.playing && !segmentPlaybackStarted) {
           segmentPlaybackStarted = true;
+          this.armPlaybackProgressTimer(player, segment, lifecycle);
           this.clearPlaybackStartTimer();
           this.log('playback_started', {
             turn_id: segment.turnId,
@@ -241,6 +259,7 @@ export class AudioOutputManager {
         }
         if (status.didJustFinish) {
           this.clearPlaybackStartTimer();
+          this.clearPlaybackProgressTimer();
           this.log('playback_finished', {
             turn_id: segment.turnId,
             generation_id: segment.generationId,
@@ -292,6 +311,7 @@ export class AudioOutputManager {
       });
     } catch {
       this.clearPlaybackStartTimer();
+      this.clearPlaybackProgressTimer();
       const player = this.player;
       this.player = null;
       this.activeSegment = null;
@@ -318,6 +338,7 @@ export class AudioOutputManager {
     message: string,
   ) {
     this.clearPlaybackStartTimer();
+    this.clearPlaybackProgressTimer();
     if (this.player === player) {
       this.player = null;
       this.activeSegment = null;
@@ -418,6 +439,19 @@ export class AudioOutputManager {
     if (this.playbackStartTimer === null) return;
     clearTimeout(this.playbackStartTimer);
     this.playbackStartTimer = null;
+  }
+
+  private clearPlaybackProgressTimer() {
+    if (this.playbackProgressTimer) clearTimeout(this.playbackProgressTimer);
+    this.playbackProgressTimer = null;
+  }
+
+  private armPlaybackProgressTimer(player: ManagedPlayer, segment: Segment, lifecycle: number) {
+    this.clearPlaybackProgressTimer();
+    this.playbackProgressTimer = setTimeout(() => {
+      if (lifecycle !== this.lifecycle || this.player !== player) return;
+      this.failPlayer(player, segment, 'playback_progress_timeout', 'Audio playback stopped making progress.');
+    }, deadlines.playbackStall);
   }
 
   private finishIfReady() {

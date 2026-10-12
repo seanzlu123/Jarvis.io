@@ -1,0 +1,15 @@
+{
+  "version": "57.0.5",
+  "files": [
+    {
+      "file": "ios/AudioStream.swift",
+      "original_sha256": "0ba1c8e66ea47809cc0ebfc16215ecb22426c7c7ee797b5ef562a6e564846bbb",
+      "patched_sha256": "74ab35f587862fb755df9c36881b1f2c5fa5a1cc397c444b6e681c65d7bacd50"
+    },
+    {
+      "file": "ios/AudioModule.swift",
+      "original_sha256": "988bad3ed7eadf2b79d0de2a02529862e7e04cf5d52c9e8ddb65b55acb133e52",
+      "patched_sha256": "474267e7617d14b3f13e73f8358b0b3b54ce9491678075848f2b97ef7d3f0f61"
+    }
+  ]
+}

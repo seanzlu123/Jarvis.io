@@ -39,6 +39,10 @@ __pycache__/
 
 # typescript
 *.tsbuildinfo
+dist-foundation/
+dist-foundation-internal/
+*.private.json
+*.private.txt
 
 # generated native folders
 /ios

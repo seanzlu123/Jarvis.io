@@ -1,0 +1,58 @@
+{
+  "method": "capped provider/protocol smoke; simulated sink; no percentile inference; not controlled model A/B",
+  "physical_verified": false,
+  "rows": [
+    {
+      "case": "fixture_tts_pcm",
+      "first_chunk_ms": 377.0,
+      "complete_ms": 615.2,
+      "audio_bytes": 160496
+    },
+    {
+      "case": "normal_counting_continuous",
+      "audio_scale": 1,
+      "first_partial_ms": 2640.0,
+      "timestamped_finals": 1,
+      "strict_token_match": true,
+      "canonical_counting_match": true,
+      "recognized_token_count": 10,
+      "post_final_nonempty_partials": 0,
+      "last_input_chunk_ms": 3965.0,
+      "first_final_ms": 4515.1,
+      "total_ms": 9456.5,
+      "events": [
+        "partial_transcript",
+        "partial_transcript",
+        "partial_transcript",
+        "committed_transcript",
+        "committed_transcript_with_timestamps",
+        "partial_transcript",
+        "partial_transcript",
+        "partial_transcript"
+      ]
+    },
+    {
+      "case": "quiet_counting_continuous",
+      "audio_scale": 0.12,
+      "first_partial_ms": 2704.4,
+      "timestamped_finals": 1,
+      "strict_token_match": true,
+      "canonical_counting_match": true,
+      "recognized_token_count": 10,
+      "post_final_nonempty_partials": 0,
+      "last_input_chunk_ms": 4020.9,
+      "first_final_ms": 4648.6,
+      "total_ms": 9666.9,
+      "events": [
+        "partial_transcript",
+        "partial_transcript",
+        "partial_transcript",
+        "committed_transcript",
+        "committed_transcript_with_timestamps",
+        "partial_transcript",
+        "partial_transcript",
+        "partial_transcript"
+      ]
+    }
+  ]
+}

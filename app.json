@@ -27,10 +27,12 @@
         "expo-audio",
         {
           "microphonePermission": "Allow Jarvis.io to access your microphone.",
-          "recordAudioAndroid": true
+          "recordAudioAndroid": true,
+          "enableBackgroundRecording": false
         }
       ],
-      "expo-asset"
+      "expo-asset",
+      "expo-secure-store"
     ]
   }
 }

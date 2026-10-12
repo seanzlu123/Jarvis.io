@@ -30,3 +30,12 @@ backend/.ruff_cache/
 .env.*
 backend/.env
 backend/.env.*
+**/.env
+**/.env.*
+**/*.private.json
+**/*.private.txt
+dist*
+patches
+modules
+src
+docs

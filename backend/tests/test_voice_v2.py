@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi.testclient import TestClient
+from test_support import AuthenticatedTestClient as TestClient
 from pydantic import ValidationError
 
 import llm
@@ -283,7 +283,7 @@ def test_tts_failure_after_text_is_sent_as_safe_protocol_error(monkeypatch):
 def test_audio_get_diagnostics_cover_success_and_404(monkeypatch, caplog):
     monkeypatch.setenv("JARVIS_V2_AUDIO_DIAGNOSTICS", "true")
     caplog.set_level(logging.INFO, logger="jarvis.voice_v2.audio")
-    session = voice_v2.VoiceSession("diagnostic-session", "nova")
+    session = voice_v2.VoiceSession("diagnostic-session", "nova", principal="test-principal")
     session.segments[(1, 1)] = b"ID3-diagnostic"
     voice_v2._sessions[session.session_id] = session
     try:

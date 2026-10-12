@@ -34,6 +34,10 @@ function resolveApiBaseUrl(): string {
   if (!url.hostname || url.username || url.password) {
     throw new Error(invalidMessage);
   }
+  const browserLoopback = Platform.OS === 'web' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (!__DEV__ && url.protocol === 'http:' && !browserLoopback) {
+    throw new Error('Jarvis: Release builds require an HTTPS backend; loopback HTTP is reserved for local browser checks.');
+  }
   return url.href.replace(/\/+$/, '');
 }
 

@@ -1,0 +1,182 @@
+diff --git a/node_modules/expo-audio/ios/AudioStream.swift b/node_modules/expo-audio/ios/AudioStream.swift
+--- a/node_modules/expo-audio/ios/AudioStream.swift
++++ b/node_modules/expo-audio/ios/AudioStream.swift
+@@ -18,6 +18,8 @@
+   private(set) var channels: Int = 0
+   private(set) var isStreaming: Bool = false
+   private var startTimestamp: AVAudioTime?
++  private var deliveredFrames: UInt64 = 0
++  private(set) var captureSessionId: String = ""
+
+   init(options: AudioStreamOptions) {
+     self.requestedSampleRate = options.sampleRate
+@@ -28,6 +30,9 @@
+
+   func start() throws {
+     guard !isStreaming else { return }
++    // Clean a partially prepared engine before another start attempt.
++    stop()
++    captureSessionId = UUID().uuidString
+
+     let session = AVAudioSession.sharedInstance()
+     try session.setCategory(.record, mode: .measurement)
+@@ -58,17 +63,11 @@
+     let needsConversion = hardwareFormat.sampleRate != targetSampleRate
+       || hardwareFormat.channelCount != targetChannels
+       || hardwareFormat.commonFormat != commonFormat
++      || hardwareFormat.isInterleaved != targetFormat.isInterleaved
+
+     if needsConversion {
+       guard let conv = AVAudioConverter(from: hardwareFormat, to: targetFormat) else {
+-        sampleRate = hardwareFormat.sampleRate
+-        channels = Int(hardwareFormat.channelCount)
+-        setupTapWithoutConversion(engine: engine, inputNode: inputNode, format: hardwareFormat)
+-        self.audioEngine = engine
+-        try engine.start()
+-        isStreaming = true
+-        emitStatus()
+-        return
++        throw AudioStreamException("The requested PCM converter could not be created.")
+       }
+       self.converter = conv
+     }
+@@ -76,43 +75,53 @@
+     sampleRate = targetSampleRate
+     channels = Int(targetChannels)
+
++    let captureId = captureSessionId
+     let bufferSize = AVAudioFrameCount(targetSampleRate * 0.1)
+
+     inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: hardwareFormat) {
+       [weak self] (buffer, when) in
+-      guard let self else { return }
++      guard let self, self.captureSessionId == captureId else { return }
+
+       if self.startTimestamp == nil {
+         self.startTimestamp = when
+       }
+
+       if let converter = self.converter {
+-        self.convertAndEmit(inputBuffer: buffer, converter: converter, targetFormat: targetFormat, when: when)
++        self.convertAndEmit(inputBuffer: buffer, converter: converter, targetFormat: targetFormat, when: when, captureId: captureId)
+       } else {
+-        self.emitBuffer(buffer: buffer, when: when)
++        self.emitBuffer(buffer: buffer, when: when, captureId: captureId)
+       }
+     }
+
+     self.audioEngine = engine
+-    try engine.start()
++    do {
++      try engine.start()
++    } catch {
++      stop()
++      throw error
++    }
+     isStreaming = true
+     emitStatus()
+   }
+
+   func stop() {
+-    guard isStreaming else { return }
++    guard isStreaming || audioEngine != nil else { return }
++    // Invalidate callbacks even when engine.start() threw before isStreaming.
++    captureSessionId = ""
+     audioEngine?.inputNode.removeTap(onBus: 0)
+     audioEngine?.stop()
+     audioEngine = nil
+     converter = nil
+     isStreaming = false
+     startTimestamp = nil
++    deliveredFrames = 0
+     emitStatus()
+
+     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+   }
+
+   private func setupTapWithoutConversion(engine: AVAudioEngine, inputNode: AVAudioInputNode, format: AVAudioFormat) {
++    let captureId = captureSessionId
+     let bufferSize = AVAudioFrameCount(format.sampleRate * 0.1)
+     inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: format) {
+       [weak self] (buffer, when) in
+@@ -120,7 +129,7 @@
+       if self.startTimestamp == nil {
+         self.startTimestamp = when
+       }
+-      self.emitBuffer(buffer: buffer, when: when)
++      self.emitBuffer(buffer: buffer, when: when, captureId: captureId)
+     }
+   }
+
+@@ -128,7 +137,8 @@
+     inputBuffer: AVAudioPCMBuffer,
+     converter: AVAudioConverter,
+     targetFormat: AVAudioFormat,
+-    when: AVAudioTime
++    when: AVAudioTime,
++    captureId: String
+   ) {
+     let frameCapacity = AVAudioFrameCount(
+       Double(inputBuffer.frameLength) * targetFormat.sampleRate / inputBuffer.format.sampleRate
+@@ -150,7 +160,7 @@
+     }
+
+     if error == nil && outputBuffer.frameLength > 0 {
+-      emitBuffer(buffer: outputBuffer, when: when)
++      emitBuffer(buffer: outputBuffer, when: when, captureId: captureId)
+     }
+   }
+
+@@ -160,7 +170,8 @@
+     ])
+   }
+
+-  private func emitBuffer(buffer: AVAudioPCMBuffer, when: AVAudioTime) {
++  private func emitBuffer(buffer: AVAudioPCMBuffer, when: AVAudioTime, captureId: String) {
++    guard captureId == captureSessionId else { return }
+     let frameLength = Int(buffer.frameLength)
+     guard frameLength > 0 else { return }
+
+@@ -180,18 +191,26 @@
+       return
+     }
+
++    let framePosition = deliveredFrames
++    deliveredFrames += UInt64(frameLength)
+     emit(event: AUDIO_STREAM_BUFFER, payload: [
+       "data": data,
+-      "sampleRate": sampleRate,
+-      "channels": channels,
+-      "timestamp": timestamp
++      "sampleRate": buffer.format.sampleRate,
++      "channels": channelCount,
++      "timestamp": timestamp,
++      "captureSessionId": captureId,
++      "frameCount": frameLength,
++      "framePosition": framePosition,
++      "clockDomain": "native_host_seconds",
++      "clockPatch": "jarvis-capture-clock-1",
++      "encoding": buffer.format.commonFormat == .pcmFormatInt16 ? "int16" : "float32"
+     ])
+   }
+
+   private func timestampSinceStart(_ when: AVAudioTime) -> Double {
+-    guard let startTimestamp else { return 0 }
++    guard let startTimestamp, when.isHostTimeValid, startTimestamp.isHostTimeValid, when.hostTime >= startTimestamp.hostTime else { return -1 }
+     let hostTimeDiff = when.hostTime - startTimestamp.hostTime
+-    return Double(hostTimeDiff) / Double(NSEC_PER_SEC)
++    return AVAudioTime.seconds(forHostTime: hostTimeDiff)
+   }
+
+   deinit {
+diff --git a/node_modules/expo-audio/ios/AudioModule.swift b/node_modules/expo-audio/ios/AudioModule.swift
+--- a/node_modules/expo-audio/ios/AudioModule.swift
++++ b/node_modules/expo-audio/ios/AudioModule.swift
+@@ -527,6 +527,7 @@
+       AsyncFunction("start") { (stream: AudioStream) in
+         try checkPermissions()
+         try stream.start()
++        return stream.captureSessionId
+       }
+
+       Function("stop") { (stream: AudioStream) in

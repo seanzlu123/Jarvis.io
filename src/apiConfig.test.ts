@@ -47,6 +47,21 @@ describe('central API configuration', () => {
     vi.stubGlobal('__DEV__', false);
     await expect(import('./apiConfig')).rejects.toThrow('EXPO_PUBLIC_API_BASE_URL');
   });
+  it('requires encryption for non-loopback Release credentials',async()=>{
+    vi.stubGlobal('__DEV__',false);vi.stubEnv('EXPO_PUBLIC_API_BASE_URL','http://backend.example.test:8000');
+    await expect(import('./apiConfig')).rejects.toThrow('Release builds require an HTTPS backend');
+  });
+  it.each(['ios', 'android'])('rejects loopback HTTP credentials in native Release on %s', async (os) => {
+    native.os = os;
+    vi.stubGlobal('__DEV__', false);
+    vi.stubEnv('EXPO_PUBLIC_API_BASE_URL', 'http://127.0.0.1:8000');
+    await expect(import('./apiConfig')).rejects.toThrow('Release builds require an HTTPS backend');
+  });
+  it('allows only the explicit browser loopback Release validation exception', async () => {
+    vi.stubGlobal('__DEV__', false);
+    vi.stubEnv('EXPO_PUBLIC_API_BASE_URL', 'http://127.0.0.1:8000');
+    expect((await import('./apiConfig')).API_BASE_URL).toBe('http://127.0.0.1:8000');
+  });
 
   it.each([
     ['http://backend.example.test:8000/', 'http://backend.example.test:8000'],
@@ -99,7 +114,7 @@ describe('backend call sites share the central URL', () => {
       bindings.elements.some((item) => item.name.text === 'API_BASE_URL')).toBe(true);
     let matches = 0;
     const visit = (node: ts.Node) => {
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'fetch') {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'authenticatedFetch') {
         const url = node.arguments[0];
         if (url && ts.isTemplateExpression(url) && url.head.text === '' && url.templateSpans.length === 1) {
           const span = url.templateSpans[0];
@@ -118,9 +133,18 @@ describe('backend call sites share the central URL', () => {
     native.os = os;
     vi.stubEnv('EXPO_PUBLIC_API_BASE_URL', 'http://backend.example.test:8000/');
     const fetchMock = vi.fn();
+    // Native secure storage is an external boundary; upload still uses the real
+    // authenticated request wrapper and asserts Authorization below.
+    vi.doMock('expo-secure-store', () => ({ getItemAsync: vi.fn(), setItemAsync: vi.fn(), deleteItemAsync: vi.fn() }));
     const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
     if (os === 'web') fetchMock.mockResolvedValueOnce(new Response(new Blob(['audio'])));
     fetchMock.mockResolvedValueOnce(Response.json({ transcript: '  Recognized words.  ' }));
+    vi.stubGlobal('fetch', fetchMock);
+    // Put enrollment first, preserving the recording and upload schedule.
+    const enrollment = vi.fn().mockResolvedValue(Response.json({ access_token: 'fixture-access', expires_in_seconds: 1800, principal:'fixture-principal' }));
+    vi.stubGlobal('fetch', enrollment);
+    const { privateAccess } = await import('./privateAccess');
+    await privateAccess.enroll('fixture-enrollment');
     vi.stubGlobal('fetch', fetchMock);
     const { transcribeRecording } = await import('./sttClient');
     const signal = new AbortController().signal;
@@ -130,6 +154,7 @@ describe('backend call sites share the central URL', () => {
       method: 'POST', signal, body: expect.any(FormData),
     }));
     expect(fetchMock.mock.calls.at(-1)?.[1].body.get('file').size).toBeGreaterThan(0);
+    expect(fetchMock.mock.calls.at(-1)?.[1].headers.get('Authorization')).toBe('Bearer fixture-access');
     if (os === 'web') expect(revoke).toHaveBeenCalledWith(uri);
     else expect(native.deleteFile).toHaveBeenCalledOnce();
   });

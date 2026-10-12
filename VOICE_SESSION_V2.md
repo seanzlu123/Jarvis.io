@@ -1,5 +1,13 @@
 # Jarvis Voice Session V2
 
+> Historical compatibility design. The `v2` feature flag now selects the foundation
+> product UI, continuous provider-VAD input, one controller, and `/voice/v3`.
+> The local gate/Turn Manager described below remains in source for rollback tests
+> and is not on the new runtime path. Use the [foundation notes](docs/foundation-technical-notes.md)
+> and [implementation report](docs/foundation-implementation.md) for current behavior.
+> Authentication is required on retained routes; older unauthenticated binaries
+> require a coordinated client/server migration. Native/physical acceptance is pending.
+
 Voice Session V2 is an opt-in, realtime voice path. V1 remains the default and
 its whole-recording pipeline is unchanged.
 
