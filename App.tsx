@@ -47,6 +47,9 @@ import { VoiceLabScreen } from './src/screens/VoiceLabScreen';
 import { useVoicePreference } from './src/useVoicePreference';
 import { createLatencyTrace, type LatencyTrace } from './src/latencyTrace';
 import { API_BASE_URL } from './src/apiConfig';
+import { createConversationMemory } from './src/conversationMemory';
+import { VOICE_ENGINE } from './src/voiceEngine';
+import { VoiceV2App } from './src/voiceV2/VoiceV2App';
 
 const AUDIO_METER_POLL_INTERVAL_MS = 100;
 const END_OF_TURN_SILENCE_MS = 1_200;
@@ -136,7 +139,7 @@ async function saveAudioForPlayback(
   };
 }
 
-export default function App() {
+function VoiceSessionV1App() {
   const { width: viewportWidth } = useWindowDimensions();
   const [screen, setScreen] = useState<'jarvis' | 'voiceLab'>('jarvis');
   const voicePreference = useVoicePreference();
@@ -150,6 +153,7 @@ export default function App() {
   const [requestError, setRequestError] = useState('');
   const [isRequestPending, setIsRequestPending] = useState(false);
   const activeRequestId = useRef(0);
+  const conversationMemory = useRef(createConversationMemory());
   const activeLatencyTrace = useRef<LatencyTrace | null>(null);
   const activeRequestController = useRef<AbortController | null>(null);
   const activePlayer = useRef<AudioPlayer | null>(null);
@@ -280,6 +284,7 @@ export default function App() {
         audioRecorder.getStatus().isRecording;
 
       activeRequestId.current += 1;
+      conversationMemory.current.cancelPendingTurn();
       activeLatencyTrace.current?.cancel('unmount');
       activeRecordingId.current = null;
       finalizingRecordingId.current = null;
@@ -416,6 +421,7 @@ export default function App() {
       dependencies: {
         getActiveRequestId: () => activeRequestId.current,
         setActiveRequestId: (requestId) => {
+          conversationMemory.current.cancelPendingTurn();
           activeRequestId.current = requestId;
           activeLatencyTrace.current?.cancel('barge_in');
           beginVoiceTrace(requestId, 'verified_barge_in');
@@ -460,6 +466,7 @@ export default function App() {
     // Invalidate first so every later recorder/network/playback continuation
     // observes a stale request before it can mutate the session.
     activeRequestId.current += 1;
+    conversationMemory.current.cancelPendingTurn();
     activeLatencyTrace.current?.cancel('stop');
     activeRecordingId.current = null;
     finalizingRecordingId.current = null;
@@ -806,59 +813,75 @@ export default function App() {
     // before preferences finished loading. Both typed and voice replies use it.
     const personaId = voicePreference.activeIdRef.current;
     const trace = turnKind === 'voice' ? traceFor(requestId) : undefined;
-    trace?.stage('llm');
-    trace?.mark('llm_request_started');
-    // Both typed messages and STT transcripts use this one Gemini request path.
-    const chatResponse = await fetch(`${API_BASE_URL}/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...trace?.headers() },
-      body: JSON.stringify({ message: text, mode: turnKind === 'voice' ? 'voice' : 'text' }),
-      signal: controller.signal,
-    });
+    const memoryTurn = conversationMemory.current.beginTurn(requestId, text);
 
-    trace?.providerTiming('llm', chatResponse.headers);
-    if (!chatResponse.ok) {
-      trace?.fail('http_error');
-      throw new Error('Chat request failed.');
+    try {
+      trace?.stage('llm');
+      trace?.mark('llm_request_started');
+      // Typed messages and STT transcripts share one provider-neutral request path.
+      const chatResponse = await fetch(`${API_BASE_URL}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...trace?.headers() },
+        body: JSON.stringify({
+          message: text,
+          mode: turnKind === 'voice' ? 'voice' : 'text',
+          history: memoryTurn.history,
+        }),
+        signal: controller.signal,
+      });
+
+      trace?.providerTiming('llm', chatResponse.headers);
+      if (!chatResponse.ok) {
+        trace?.fail('http_error');
+        throw new Error('Chat request failed.');
+      }
+
+      const chatData: unknown = await chatResponse.json();
+      trace?.mark('llm_response_received');
+      if (!hasChatResponse(chatData)) {
+        trace?.fail('invalid_response');
+        throw new Error('The backend returned an invalid chat response.');
+      }
+
+      // Stop or a newer turn may have invalidated this request while the LLM ran.
+      if (activeRequestId.current !== requestId || controller.signal.aborted) {
+        conversationMemory.current.cancelPendingTurn(requestId);
+        return;
+      }
+
+      setJarvisResponse(chatData.response);
+      // The current LLM turn is complete. Later speech synthesis failures do
+      // not invent an assistant turn; this is the real response already shown.
+      conversationMemory.current.completeTurn(requestId, chatData.response);
+
+      trace?.stage('tts');
+      trace?.mark('tts_request_started');
+      const ttsResponse = await fetch(`${API_BASE_URL}/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...trace?.headers() },
+        body: JSON.stringify({ text: chatData.response, persona_id: personaId }),
+        signal: controller.signal,
+      });
+
+      trace?.providerTiming('tts', ttsResponse.headers);
+      if (!ttsResponse.ok) {
+        trace?.fail('http_error');
+        throw new Error('Speech request failed.');
+      }
+
+      const { uri, cleanup } = await saveAudioForPlayback(ttsResponse, requestId, trace);
+      if (activeRequestId.current !== requestId || controller.signal.aborted) {
+        cleanup();
+        conversationMemory.current.cancelPendingTurn(requestId);
+        return;
+      }
+
+      // The player carries the source of the turn to its completion callback.
+      startPlayback(uri, cleanup, requestId, turnKind);
+    } catch (error) {
+      conversationMemory.current.cancelPendingTurn(requestId);
+      throw error;
     }
-
-    const chatData: unknown = await chatResponse.json();
-    trace?.mark('llm_response_received');
-    if (!hasChatResponse(chatData)) {
-      trace?.fail('invalid_response');
-      throw new Error('The backend returned an invalid chat response.');
-    }
-
-    // Stop or a newer turn may have invalidated this request while Gemini ran.
-    if (activeRequestId.current !== requestId) {
-      return;
-    }
-
-    setJarvisResponse(chatData.response);
-
-    trace?.stage('tts');
-    trace?.mark('tts_request_started');
-    const ttsResponse = await fetch(`${API_BASE_URL}/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...trace?.headers() },
-      body: JSON.stringify({ text: chatData.response, persona_id: personaId }),
-      signal: controller.signal,
-    });
-
-    trace?.providerTiming('tts', ttsResponse.headers);
-    if (!ttsResponse.ok) {
-      trace?.fail('http_error');
-      throw new Error('Speech request failed.');
-    }
-
-    const { uri, cleanup } = await saveAudioForPlayback(ttsResponse, requestId, trace);
-    if (activeRequestId.current !== requestId) {
-      cleanup();
-      return;
-    }
-
-    // The player carries the source of the turn to its completion callback.
-    startPlayback(uri, cleanup, requestId, turnKind);
   }
 
   async function handleSendMessage() {
@@ -1285,3 +1308,7 @@ const styles = StyleSheet.create({
     height: 30,
   },
 });
+
+export default function App() {
+  return VOICE_ENGINE === 'v2' ? <VoiceV2App /> : <VoiceSessionV1App />;
+}

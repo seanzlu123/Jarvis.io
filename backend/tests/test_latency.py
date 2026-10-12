@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from test_main import client, main, stt, tts
+import llm
 import latency
 
 TRACE_ID = "jv-" + "a" * 32
@@ -22,8 +23,8 @@ def test_provider_timing_echoes_trace_without_changing_body_or_provider_argument
     mock_clock(monkeypatch)
     monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-key")
     if stage == "llm":
-        provider = Mock(return_value=SimpleNamespace(output_text="private response"))
-        monkeypatch.setattr(main.gemini_client.interactions, "create", provider)
+        provider = Mock(return_value="private response")
+        monkeypatch.setattr(main, "generate_reply", provider)
         response = client.post("/chat", headers=HEADERS, json={"message": "private prompt", "mode": "voice"})
         assert response.json() == {"response": "private response"}
     else:
@@ -45,7 +46,7 @@ def test_provider_timing_echoes_trace_without_changing_body_or_provider_argument
 
 @pytest.mark.parametrize("trace_id", [None, "bad", "email@example.com", "jv-" + "a" * 33, "jv-" + "A" * 32])
 def test_missing_or_uncontrolled_trace_id_is_not_echoed_and_does_not_fail_requests(monkeypatch, trace_id):
-    monkeypatch.setattr(main.gemini_client.interactions, "create", Mock(return_value=SimpleNamespace(output_text="ok")))
+    monkeypatch.setattr(main, "generate_reply", Mock(return_value="ok"))
     response = client.post("/chat", json={"message": "hello"}, headers={} if trace_id is None else {"X-Jarvis-Trace-Id": trace_id})
     assert response.status_code == 200
     assert "X-Jarvis-Trace-Id" not in response.headers
@@ -57,7 +58,7 @@ def test_failed_provider_has_duration_but_never_exposes_error_content(monkeypatc
     mock_clock(monkeypatch)
     monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-key")
     if stage == "llm":
-        monkeypatch.setattr(main.gemini_client.interactions, "create", Mock(side_effect=RuntimeError("private prompt and secret")))
+        monkeypatch.setattr(main, "generate_reply", Mock(side_effect=llm.LLMProviderError("private prompt and secret")))
         response = client.post("/chat", headers=HEADERS, json={"message": "hello"})
     else:
         monkeypatch.setattr(tts.httpx, "post", Mock(side_effect=httpx.ConnectError("private token")))
@@ -86,10 +87,10 @@ def test_trace_header_is_allowed_in_browser_preflight():
 def test_concurrent_requests_have_isolated_collectors(monkeypatch):
     from threading import Barrier
     rendezvous = Barrier(2)
-    def provider(**_):
+    def provider(*_):
         rendezvous.wait(timeout=5)
-        return SimpleNamespace(output_text="ok")
-    monkeypatch.setattr(main.gemini_client.interactions, "create", provider)
+        return "ok"
+    monkeypatch.setattr(main, "generate_reply", provider)
     ids = ["jv-" + digit * 32 for digit in ("b", "c")]
     def request(trace_id):
         return client.post("/chat", headers={"X-Jarvis-Trace-Id": trace_id}, json={"message": "hello"})
@@ -103,8 +104,40 @@ def test_concurrent_requests_have_isolated_collectors(monkeypatch):
 
 def test_broken_instrument_clock_never_changes_provider_behavior(monkeypatch):
     monkeypatch.setattr(latency, "perf_counter", Mock(side_effect=RuntimeError("timer failed")))
-    monkeypatch.setattr(main.gemini_client.interactions, "create", Mock(return_value=SimpleNamespace(output_text="ok")))
+    monkeypatch.setattr(main, "generate_reply", Mock(return_value="ok"))
     response = client.post("/chat", headers=HEADERS, json={"message": "hello"})
     assert response.status_code == 200
     assert response.json() == {"response": "ok"}
     assert "Server-Timing" not in response.headers
+
+
+@pytest.mark.parametrize("provider_name", ["gemini", "openai"])
+def test_llm_provider_timing_wraps_either_selected_adapter(monkeypatch, provider_name):
+    mock_clock(monkeypatch)
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", provider_name)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai")
+    if provider_name == "gemini":
+        provider = Mock(return_value=SimpleNamespace(text="safe reply"))
+        monkeypatch.setattr(
+            llm,
+            "_gemini_client",
+            SimpleNamespace(models=SimpleNamespace(generate_content=provider)),
+        )
+    else:
+        provider = Mock(return_value=SimpleNamespace(output_text="safe reply"))
+        monkeypatch.setattr(
+            llm,
+            "_openai_client",
+            SimpleNamespace(responses=SimpleNamespace(create=provider)),
+        )
+
+    response = client.post(
+        "/chat",
+        headers=HEADERS,
+        json={"message": "private prompt", "mode": "voice"},
+    )
+    assert response.status_code == 200
+    assert response.headers["Server-Timing"] == "llm_provider;dur=125.000"
+    assert "private prompt" not in str(response.headers)
+    assert TRACE_ID not in str(provider.call_args)

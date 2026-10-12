@@ -26,8 +26,8 @@ to meet the usual length target.
 """
 
 
-def response_options(mode: ChatMode) -> dict[str, str]:
-    """Leave legacy/text prompting unchanged; never truncate provider output."""
+def instructions_for_mode(mode: ChatMode) -> str | None:
+    """Return provider-neutral instructions without truncating provider output."""
     if mode == "voice":
-        return {"system_instruction": CONCISE_VOICE_INSTRUCTIONS}
-    return {}
+        return CONCISE_VOICE_INSTRUCTIONS
+    return None

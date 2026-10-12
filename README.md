@@ -1,8 +1,8 @@
 # Jarvis.io
 
-Jarvis.io is an Expo/React Native client with a FastAPI backend. A typed prompt
-flows through Gemini for a text response, then through the backend's TTS route
-to generate and play Jarvis speech.
+Jarvis.io is an Expo/React Native client with a FastAPI backend. A typed or
+transcribed prompt flows through the backend's configurable LLM boundary, then
+through the TTS route to generate and play Jarvis speech.
 
 ## Run locally
 
@@ -11,7 +11,7 @@ to generate and play Jarvis speech.
 - Node.js and npm
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
-- Gemini and ElevenLabs API credentials
+- Gemini or OpenAI credentials, plus ElevenLabs API credentials
 
 ### 1. Install dependencies
 
@@ -30,11 +30,20 @@ uv sync
 
 ### 2. Configure backend secrets
 
-Create `backend/.env` from `backend/.env.example`. This file is ignored by Git;
-never put these values in `App.tsx` or commit them.
+Create `backend/.env` with the private variables below. This file is ignored by
+Git; never put these values in `App.tsx` or commit them.
 
 ```env
 GEMINI_API_KEY=your-gemini-api-key
+# Optional; these are the defaults.
+JARVIS_LLM_PROVIDER=gemini
+GEMINI_MODEL=gemini-3.8-flash
+# Required only when JARVIS_LLM_PROVIDER=openai.
+OPENAI_API_KEY=your-openai-api-key
+OPENAI_MODEL=gpt-5.6-luna
+# Voice V2 defaults. Model choice remains server-owned and allowlisted.
+JARVIS_V2_OPENAI_MODEL=gpt-6-luna
+ELEVENLABS_V2_TTS_MODEL=eleven_flash_v2_5
 ELEVENLABS_API_KEY=your-elevenlabs-api-key
 ELEVENLABS_VOICE_ID=your-saved-jarvis-voice-id
 # Optional. The backend defaults to eleven_multilingual_v2.
@@ -128,15 +137,66 @@ Backend, from `backend/`:
 uv run pytest
 ```
 
+Run the small live LLM-stage benchmark from `backend/` with:
+
+```powershell
+uv run python scripts/benchmark_llm.py
+```
+
+It performs five low-cost calls per GPT model with the same prompt, history,
+voice policy, and `reasoning.effort=none`. It reports text TTFT, full response
+time, and character counts, plus a non-streaming Gemini reference when configured.
+It does not measure full voice TTFA.
+
 ## Current architecture
 
 ```text
 Expo app
-  -> POST /chat -> Gemini -> JSON text
+  -> POST /chat + bounded prior turns
+  -> backend LLM boundary -> Gemini (default) or OpenAI -> JSON text
   -> POST /tts  -> ElevenLabs -> MP3 bytes
   -> Expo audio player -> device playback
 ```
 
+Conversation Memory V0 is a maximum of 12 recent user/assistant messages held
+only in the active app process. It is shared by typed and voice turns, is never
+persisted, and can be cleared by an app reload or restart. This short-lived
+dialogue context is not the future Personal Brain, which would be a separate
+long-term user-memory system.
+
 The ElevenLabs-specific HTTP request and credentials live in `backend/tts.py`.
 The FastAPI route and Expo playback flow only depend on the general contract:
 text in, MP3 bytes out.
+
+## Voice Session V2
+
+V1 remains the default and is selected independently from V2:
+
+```env
+EXPO_PUBLIC_VOICE_ENGINE=v2
+```
+
+V2 requires an Expo SDK 57 native development build; the SDK's web implementation
+does not expose `useAudioStream` PCM capture. V2 requests mono int16 at 16 kHz,
+uses the actual rate/channel count returned by Expo, downmixes if necessary, and
+connects the phone directly to Scribe v2 Realtime with a backend-minted 15-minute
+single-use token. The permanent ElevenLabs key never enters the app bundle.
+
+The backend `/voice/v2` WebSocket streams GPT-6 Luna text deltas, chunks them into
+speech phrases, and starts ElevenLabs Flash v2.5 WebSocket synthesis while later
+text is still arriving. Because incremental native PCM playback has not been
+validated, the current `completed_phrase_segments` strategy queues small completed
+MP3 phrases through Expo Audio. Turn and generation IDs make late text/audio events
+harmless after Stop, continuation recovery, or cancellation.
+
+Automatic activity-based interruption during assistant playback is deliberately
+off because activity detection is not speaker verification. An explicit
+development-only switch exists for infrastructure testing:
+
+```env
+EXPO_PUBLIC_V2_ALLOW_UNVERIFIED_BARGE_IN=false
+```
+
+The full architecture, exact Turn Manager formulas, benchmark snapshot, physical
+iPhone/AirPods acceptance procedure, risks, and teaching handoff are in
+[VOICE_SESSION_V2.md](VOICE_SESSION_V2.md).

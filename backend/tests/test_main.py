@@ -4,7 +4,6 @@
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 os.environ["GEMINI_API_KEY"] = "fake-key"
@@ -17,6 +16,7 @@ import httpx
 import pytest
 
 import main
+import llm
 import stt
 import tts
 from voice_personas import VOICE_IDS
@@ -33,13 +33,9 @@ def test_health_returns_ok():
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
-def test_chat_returns_gemini_response(monkeypatch):
-    #Create a pretend Gemini result with the same output_text property that our backend expects.
-    fake_interaction = SimpleNamespace(output_text="Hello from mocked Gemini!")
-
-    #Replace Gemini's real network method with a mock that returns our pretend result.
-    mock_create = Mock(return_value=fake_interaction)
-    monkeypatch.setattr(main.gemini_client.interactions, "create", mock_create)
+def test_chat_returns_provider_response(monkeypatch):
+    generate = Mock(return_value="Hello from a mocked provider!")
+    monkeypatch.setattr(main, "generate_reply", generate)
 
     #Send a normal request to FastAPI; no real Gemini request is made.
     response = client.post(
@@ -49,26 +45,26 @@ def test_chat_returns_gemini_response(monkeypatch):
 
     #Verify FastAPI preserved the frontend response shape.
     assert response.status_code == 200
-    assert response.json() == {"response": "Hello from mocked Gemini!"}
+    assert response.json() == {"response": "Hello from a mocked provider!"}
 
-    #Verify our backend forwarded the correct model and user message to Gemini.
-    mock_create.assert_called_once_with(
-        model="gemini-3.8-flash",
-        input="Hello, Jarvis!"
+    # The current user turn is appended once after the prior history.
+    generate.assert_called_once_with(
+        [{"role": "user", "content": "Hello, Jarvis!"}],
+        "text",
     )
 
 
 
-def test_chat_hides_gemini_errors(monkeypatch):
+def test_chat_hides_provider_errors(monkeypatch):
     # Simulate a low-level upstream failure that the frontend should never see.
     def fail_to_generate(*args, **kwargs):
         raise ConnectionError("Internal Gemini connection details")
 
     # Replace the real Gemini call with the failing pretend version.
     monkeypatch.setattr(
-        main.gemini_client.interactions,
-        "create",
-        fail_to_generate,
+        main,
+        "generate_reply",
+        Mock(side_effect=llm.LLMProviderError("private provider details")),
     )
 
     # Call the route normally, as the frontend would.
@@ -82,6 +78,68 @@ def test_chat_hides_gemini_errors(monkeypatch):
     assert response.json() == {
         "detail": "Jarvis could not get a response.",
     }
+
+
+def test_chat_hides_configuration_errors(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "generate_reply",
+        Mock(side_effect=llm.LLMConfigurationError("private configuration details")),
+    )
+    response = client.post("/chat", json={"message": "Hello, Jarvis."})
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Jarvis language generation is not configured on this server.",
+    }
+
+
+def test_chat_preserves_bounded_history_order_and_appends_current_once(monkeypatch):
+    generate = Mock(return_value="Context-aware reply.")
+    monkeypatch.setattr(main, "generate_reply", generate)
+    history = [
+        {
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": f"turn-{index}",
+        }
+        for index in range(14)
+    ]
+    response = client.post(
+        "/chat",
+        json={"message": "follow-up", "mode": "voice", "history": history},
+    )
+    assert response.status_code == 200
+    messages, mode = generate.call_args.args
+    assert mode == "voice"
+    assert messages == history[-12:] + [{"role": "user", "content": "follow-up"}]
+    assert messages.count({"role": "user", "content": "follow-up"}) == 1
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [{"role": "system", "content": "unsafe"}],
+        [{"role": "tool", "content": "unsafe"}],
+        [{"role": "user", "content": "ok", "extra": "unsafe"}],
+    ],
+)
+def test_chat_rejects_unapproved_history_roles_and_fields(monkeypatch, history):
+    generate = Mock()
+    monkeypatch.setattr(main, "generate_reply", generate)
+    response = client.post("/chat", json={"message": "hello", "history": history})
+    assert response.status_code == 422
+    generate.assert_not_called()
+
+
+def test_chat_rejects_excessive_history_size(monkeypatch):
+    generate = Mock()
+    monkeypatch.setattr(main, "generate_reply", generate)
+    history = [
+        {"role": "user" if index % 2 == 0 else "assistant", "content": "x" * 1_001}
+        for index in range(12)
+    ]
+    response = client.post("/chat", json={"message": "hello", "history": history})
+    assert response.status_code == 422
+    generate.assert_not_called()
 
 
 def test_chat_rejects_an_empty_message():
@@ -235,7 +293,7 @@ def test_stt_returns_a_provider_transcript(monkeypatch):
     mock_post.assert_called_once_with(
         "https://api.elevenlabs.io/v1/speech-to-text",
         headers={"xi-api-key": "fake-elevenlabs-key"},
-        data={"model_id": "scribe_v2"},
+        data={"model_id": "scribe_v2", "language_code": "eng"},
         files={"file": ("utterance.m4a", b"pretend-audio", "audio/mp4")},
         timeout=60.0,
     )

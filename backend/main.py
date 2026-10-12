@@ -1,25 +1,23 @@
 from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from dotenv import load_dotenv
-from google import genai
+from typing import Literal
 
 from tts import TTSConfigurationError, TTSSynthesisError, synthesize_speech
 from stt import STTConfigurationError, STTTranscriptionError, transcribe_speech
 from voice_personas import VoicePersonaId
-from response_policy import ChatMode, response_options
+from response_policy import ChatMode
 from latency import ProviderTimingMiddleware, provider_span
+from llm import ChatMessage, LLMConfigurationError, LLMProviderError, generate_reply
+from voice_v2 import router as voice_v2_router
 
 #Load environment variables from .env file
 load_dotenv()
 
-#Create one reusable client for Gemini API requests.
-gemini_client = genai.Client()
-
-
-
 # Create the Jarvis backend application object.
 app = FastAPI()
+app.include_router(voice_v2_router)
 app.add_middleware(ProviderTimingMiddleware)
 
 # Allow the local Expo web app to call this development backend.
@@ -38,10 +36,40 @@ def health():
     return {"status": "ok"}
 
 
+MAX_HISTORY_MESSAGES = 12
+MAX_HISTORY_INPUT_MESSAGES = 24
+MAX_HISTORY_CONTENT_CHARS = 2_000
+MAX_HISTORY_TOTAL_CHARS = 12_000
+
+
+class HistoryMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=MAX_HISTORY_CONTENT_CHARS)
+
+
 class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=2000)
     # Older clients remain text-mode. Only validated modality selects policy.
     mode: ChatMode = "text"
+    history: list[HistoryMessage] = Field(
+        default_factory=list,
+        max_length=MAX_HISTORY_INPUT_MESSAGES,
+    )
+
+    @field_validator("history", mode="after")
+    @classmethod
+    def keep_recent_history(
+        cls, history: list[HistoryMessage]
+    ) -> list[HistoryMessage]:
+        return history[-MAX_HISTORY_MESSAGES:]
+
+    @model_validator(mode="after")
+    def enforce_history_size(self):
+        if sum(len(message.content) for message in self.history) > MAX_HISTORY_TOTAL_CHARS:
+            raise ValueError("Conversation history is too large.")
+        return self
 
 
 class TTSRequest(BaseModel):
@@ -53,27 +81,25 @@ class TTSRequest(BaseModel):
 @app.post("/chat")
 def chat(request: ChatRequest):
     try:
-        #Send the user's message to Gemini and wait for response.
+        messages: list[ChatMessage] = [
+            {"role": message.role, "content": message.content}
+            for message in request.history
+        ]
+        # The current message is separate from prior history and appended once.
+        messages.append({"role": "user", "content": request.message})
+
         with provider_span("llm"):
-            interaction = gemini_client.interactions.create(
-                model = "gemini-3.8-flash",
-                input=request.message,
-                **response_options(request.mode),
-            )
+            reply = generate_reply(messages, request.mode)
 
-        #Reject an unexpected successful response that contains no readable text.
-        if not interaction.output_text:
-            raise HTTPException(
-                status_code=502,
-                detail="Gemini returned an empty response."
-            )
-
-        #keep our existing frontend response contract unchanged.
-        return {"response": interaction.output_text}
-    except HTTPException:
-        raise
-    except Exception:
-        #Do not expose Gemini errors, API keys, or internal details to the frontend.
+        # Keep the existing frontend response contract unchanged.
+        return {"response": reply}
+    except LLMConfigurationError:
+        raise HTTPException(
+            status_code=503,
+            detail="Jarvis language generation is not configured on this server.",
+        ) from None
+    except LLMProviderError:
+        # Do not expose provider errors, API keys, or internal details.
         raise HTTPException(
             status_code=502,
             detail="Jarvis could not get a response.",

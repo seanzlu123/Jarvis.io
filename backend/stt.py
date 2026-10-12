@@ -32,7 +32,7 @@ def transcribe_speech(
             response = httpx.post(
                 "https://api.elevenlabs.io/v1/speech-to-text",
                 headers={"xi-api-key": api_key},
-                data={"model_id": "scribe_v2"},
+                data={"model_id": "scribe_v2", "language_code": "eng"},
                 files={
                     "file": (
                         filename,
