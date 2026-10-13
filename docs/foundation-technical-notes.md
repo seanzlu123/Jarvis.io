@@ -73,20 +73,30 @@ The ledger retains at most six turns and 12,000 total characters, including assi
 
 ## Private access setup
 
+For daily same-computer browser development, see
+[reusable local developer login](local-developer-login.md). Its explicit launcher
+reuses the access JWT and resource controls described here. The instructions
+below remain the operator enrollment workflow for hosted or LAN private testing.
+
 All paid HTTP routes, token issuance, both voice sockets and retained legacy audio retrieval require JWT access. JWT verification uses PyJWT, pinned issuer/audience and HS256 only, with mandatory expiry/issued-at/nonce/principal claims. Missing or short signing keys fail closed. Browser origins are an exact allowlist; CORS does not authorize requests. Release credentials require HTTPS outside loopback web validation.
 
-No new production key was generated or installed during this task. The operator should create a **new** signing key in a private folder outside this OneDrive checkout. Do not put that folder in a synchronized/public location, frontend env, bundle or Git. On Windows, restrict its ACL to the operator; the script's `0600` mode alone does not establish Windows ACL protection.
+No new production key was generated or installed during this task. Preserve any existing signing key. The Windows key file is `%LOCALAPPDATA%\JarvisPrivate\auth.private.json`, outside the OneDrive checkout. Only a new environment without a key needs initial key creation. Do not put that folder in a synchronized/public location, frontend env, bundle or Git. On Windows, restrict its ACL to the operator; the script's `0600` mode alone does not establish Windows ACL protection.
 
 From `backend`, using an already existing, ACL-protected private directory:
 
 ```powershell
-uv run python scripts/private_access.py --setup --out C:\JarvisPrivate\auth.private.json
+$taskPrivateDirectory = Join-Path $env:LOCALAPPDATA 'JarvisPrivate'
+$taskSigningKeyFile = Join-Path $taskPrivateDirectory 'auth.private.json'
+if (-not (Test-Path -LiteralPath $taskSigningKeyFile)) {
+    uv run python scripts/private_access.py --setup --out $taskSigningKeyFile
+}
 ```
 
 Set the new key in the backend process without printing it:
 
 ```powershell
-$taskAuth = Get-Content -Raw -LiteralPath C:\JarvisPrivate\auth.private.json | ConvertFrom-Json
+$taskSigningKeyFile = Join-Path $env:LOCALAPPDATA 'JarvisPrivate\auth.private.json'
+$taskAuth = Get-Content -Raw -LiteralPath $taskSigningKeyFile | ConvertFrom-Json
 $env:JARVIS_AUTH_SIGNING_KEY = $taskAuth.JARVIS_AUTH_SIGNING_KEY
 $env:JARVIS_BROWSER_ORIGINS = 'http://localhost:8081,http://127.0.0.1:8081'
 uv run uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
@@ -95,7 +105,10 @@ uv run uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
 In a separate operator terminal, issue a ten-minute proof for a private test principal:
 
 ```powershell
-uv run python scripts/private_access.py --key-file C:\JarvisPrivate\auth.private.json --principal private-test-user --out C:\JarvisPrivate\enrollment.private.txt
+$taskPrivateDirectory = Join-Path $env:LOCALAPPDATA 'JarvisPrivate'
+$taskSigningKeyFile = Join-Path $taskPrivateDirectory 'auth.private.json'
+$taskEnrollmentFile = Join-Path $taskPrivateDirectory 'enrollment.private.txt'
+uv run python scripts/private_access.py --key-file $taskSigningKeyFile --principal private-test-user --out $taskEnrollmentFile
 ```
 
 Open that file privately and enter its contents in Jarvis's Private access code field. The backend validates the signed proof before issuing 30-minute access. There is no unauthenticated privileged-token minting endpoint. Delete the enrollment file after use; renew with a fresh proof after access expiry. No passwords/provider keys belong in that field. Proof files are not diagnostic exports. The script refuses overwrites and never prints credentials. Native access uses SecureStore; browser access remains memory-only. Expiry stops foundation work and returns to login while preserving the same principal's conversation. Credential restoration/enrollment/401 callbacks reject stale revisions, and persistent writes/deletes are serialized.

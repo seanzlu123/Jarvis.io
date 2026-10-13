@@ -19,6 +19,44 @@ const storageKey = "jarvis.private.access.v1";
 function notify() {
   for (const observer of observers) observer();
 }
+
+function localDeveloperBackend() {
+  if (Platform.OS !== "web") return false;
+  try {
+    const url = new URL(API_BASE_URL);
+    return (
+      ["http:", "https:"].includes(url.protocol) &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
+      !url.username && !url.password && url.pathname === "/"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function supportsDeveloperLogin(): Promise<boolean> {
+  if (!localDeveloperBackend()) return false;
+  const controller = new AbortController();
+  try {
+    return await bounded(
+      (async () => {
+        const response = await fetch(`${API_BASE_URL}/auth/capabilities`, {
+          signal: controller.signal,
+          redirect: "error",
+          cache: "no-store",
+        });
+        return response.ok && (await response.json()).developer_login === true;
+      })(),
+      2000,
+      "capabilities_timeout",
+    );
+  } catch {
+    return false;
+  } finally {
+    controller.abort();
+  }
+}
+
 export const privateAccess = {
   subscribe(observer: () => void) {
     observers.add(observer);
@@ -66,6 +104,15 @@ export const privateAccess = {
     }
   },
   async enroll(code: string) {
+    return this.exchange("enroll", code.trim());
+  },
+  async developerSignIn(passcode: string) {
+    if (!localDeveloperBackend()) throw new Error("developer_login_unavailable");
+    return this.exchange("developer", passcode);
+  },
+  async exchange(method: "enroll" | "developer", credential: string) {
+    if (method === "developer" && !localDeveloperBackend())
+      throw new Error("developer_login_unavailable");
     const revision = ++credentialRevision;
     enrollmentAbort?.abort();
     const controller = new AbortController();
@@ -73,12 +120,16 @@ export const privateAccess = {
     try {
       const result = await bounded(
         (async () => {
-          const response = await fetch(`${API_BASE_URL}/auth/enroll`, {
+          const response = await fetch(`${API_BASE_URL}/auth/${method}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ code: code.trim() }),
+            body: JSON.stringify(method === "enroll" ? { code: credential } : { passcode: credential }),
             signal: controller.signal,
+            redirect: "error",
+            cache: "no-store",
           });
+          if (method === "developer" && response.status === 429)
+            throw new Error("developer_login_limited");
           if (!response.ok) throw new Error("enrollment_failed");
           return response.json();
         })(),

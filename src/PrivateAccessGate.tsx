@@ -12,7 +12,7 @@ import {
   ScrollView,
   Share,
 } from "react-native";
-import { privateAccess } from "./privateAccess";
+import { privateAccess, supportsDeveloperLogin } from "./privateAccess";
 import { DIAGNOSTICS_ENABLED } from "./voiceV2/foundationConfig";
 import { useFoundationSession } from "./voiceV2/useFoundationSession";
 import { DiagnosticsPanel } from "./voiceV2/DiagnosticsPanel";
@@ -114,6 +114,18 @@ export function PrivateAccessGate({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [offline, setOffline] = useState(false);
+  const [developerAvailable, setDeveloperAvailable] = useState(false);
+  const [developerMode, setDeveloperMode] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void supportsDeveloperLogin().then((available) => {
+      if (active) {
+        setDeveloperAvailable(available);
+        if (!available) setDeveloperMode(false);
+      }
+    });
+    return () => { active = false; };
+  }, [ready]);
   useEffect(() => {
     const unsubscribe = privateAccess.subscribe(() =>
       setReady(privateAccess.ready()),
@@ -133,11 +145,17 @@ export function PrivateAccessGate({
     setBusy(true);
     setError("");
     try {
-      await privateAccess.enroll(code);
+      if (developerMode) await privateAccess.developerSignIn(code);
+      else await privateAccess.enroll(code);
       setCode("");
-    } catch {
+    } catch (failure) {
+      setCode("");
       setError(
-        "That code could not be used. Ask for a fresh private access code.",
+        developerMode
+          ? failure instanceof Error && failure.message === "developer_login_limited"
+            ? "Too many attempts. Wait a minute, then try again."
+            : "Could not sign in. Check your developer passcode and local backend."
+          : "That code could not be used. Ask for a fresh private access code.",
       );
     } finally {
       setBusy(false);
@@ -159,11 +177,31 @@ export function PrivateAccessGate({
             <Text style={styles.brand}>Jarvis</Text>
             <Text style={styles.title}>{"Your assistant,\nwithin reach."}</Text>
             <Text style={styles.copy}>
-              Enter your private access code to begin.
+              {developerMode
+                ? "Use your developer passcode with the backend running locally on this computer."
+                : "Enter your private access code to begin."}
             </Text>
+            {developerAvailable ? (
+              <View style={styles.loginOptions}>
+                {([false, true] as const).map((developer) => (
+                  <Pressable
+                    key={String(developer)}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: developerMode === developer }}
+                    disabled={busy}
+                    onPress={() => { setDeveloperMode(developer); setCode(""); setError(""); }}
+                    style={styles.loginOption}
+                  >
+                    <Text style={developerMode === developer ? styles.selectedOption : styles.copy}>
+                      {developer ? "Developer sign in" : "Private access"}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
             <TextInput
-              accessibilityLabel="Private access code"
-              placeholder="Private access code"
+              accessibilityLabel={developerMode ? "Developer passcode" : "Private access code"}
+              placeholder={developerMode ? "Developer passcode" : "Private access code"}
               placeholderTextColor="#78869c"
               secureTextEntry
               autoCapitalize="none"
@@ -229,6 +267,9 @@ const styles = StyleSheet.create({
   brand: { color: "#a5d5f5", fontSize: 16, letterSpacing: 3 },
   title: { color: "#f3f6fb", fontSize: 36, lineHeight: 44 },
   copy: { color: "#aab8cc", fontSize: 16, lineHeight: 24 },
+  loginOptions: { flexDirection: "row", gap: 16 },
+  loginOption: { minHeight: 44, justifyContent: "center" },
+  selectedOption: { color: "#badff7", fontSize: 16, lineHeight: 24, fontWeight: "600" },
   input: {
     minHeight: 52,
     borderColor: "#293a50",

@@ -165,6 +165,14 @@ voice policy, and `reasoning.effort=none`. It reports text TTFT, full response
 time, and character counts, plus a non-streaming Gemini reference when configured.
 It does not measure full voice TTFA.
 
+## Reusable local developer sign in
+
+For daily Mac/Windows browser development, use the optional loopback-only backend
+launcher and reusable passphrase described in
+[Local developer login](docs/local-developer-login.md). Normal hosted private
+enrollment remains available. Developer login never activates through an
+environment variable or the production Docker entrypoint.
+
 ## Current architecture
 
 ```text

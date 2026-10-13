@@ -157,7 +157,16 @@ class PrivateAccessMiddleware:
             origin = headers.get(b"origin", b"").decode()
             if origin and origin not in origins():
                 raise HTTPException(403, "Browser origin is not allowed.")
-            if scope["path"] == "/auth/enroll":
+            if scope["path"] == "/auth/capabilities" and scope["method"] == "GET":
+                return await self.app(scope, receive, send)
+            if scope["path"] == "/auth/developer":
+                from developer_auth import developer_access
+
+                access = developer_access(scope)
+                signing_key()
+                access.charge_attempt()
+                limit = 4096
+            elif scope["path"] == "/auth/enroll":
                 signing_key()
                 charge("enrollment:" + str(scope.get("client", ("unknown",))[0]), 10)
                 limit = 4096

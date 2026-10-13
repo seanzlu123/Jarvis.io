@@ -1,4 +1,4 @@
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -14,6 +14,8 @@ from llm import ChatMessage, LLMConfigurationError, LLMProviderError, generate_r
 from voice_v2 import router as voice_v2_router
 from voice_v3 import router as voice_v3_router
 from auth import PrivateAccessMiddleware, origins, enroll
+from starlette.concurrency import run_in_threadpool
+from developer_auth import MAX_PASSCODE_BYTES, developer_access
 
 #Load environment variables from .env file
 load_dotenv()
@@ -49,6 +51,33 @@ class EnrollmentRequest(BaseModel):
 @app.post("/auth/enroll")
 def private_enrollment(request: EnrollmentRequest):
     return JSONResponse(enroll(request.code), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/auth/capabilities")
+def authentication_capabilities(request: Request):
+    try:
+        developer_access(request.scope)
+        available = True
+    except HTTPException:
+        available = False
+    return JSONResponse({"developer_login": available}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/auth/developer")
+async def developer_sign_in(request: Request):
+    access = developer_access(request.scope)
+    # Pydantic's default validation errors include submitted input. Parse this
+    # credential body explicitly so malformed secrets never enter error output.
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict) or set(payload) != {"passcode"} or not isinstance(payload["passcode"], str):
+            raise ValueError()
+        if not 1 <= len(payload["passcode"].encode("utf-8")) <= MAX_PASSCODE_BYTES:
+            raise ValueError()
+    except (ValueError, TypeError, UnicodeError):
+        raise HTTPException(400, "Enter a valid developer passcode.") from None
+    result = await run_in_threadpool(access.login, payload["passcode"])
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 MAX_HISTORY_MESSAGES = 12

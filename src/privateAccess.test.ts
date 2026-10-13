@@ -4,6 +4,7 @@ const native = vi.hoisted(() => ({
   get: vi.fn(),
   set: vi.fn(),
   remove: vi.fn(),
+  api: "https://fixture.invalid",
 }));
 vi.mock("react-native", () => ({
   Platform: {
@@ -17,13 +18,112 @@ vi.mock("expo-secure-store", () => ({
   setItemAsync: native.set,
   deleteItemAsync: native.remove,
 }));
-vi.mock("./apiConfig", () => ({ API_BASE_URL: "https://fixture.invalid" }));
+vi.mock("./apiConfig", () => ({ get API_BASE_URL() { return native.api; } }));
 beforeEach(() => {
   vi.resetModules();
   native.os = "ios";
+  native.api = "https://fixture.invalid";
   native.get.mockReset();
   native.set.mockReset();
   native.remove.mockReset();
+});
+
+describe("local developer sign in", () => {
+  beforeEach(() => {
+    native.os = "web";
+    native.api = "http://127.0.0.1:8000";
+  });
+
+  it.each([
+    "https://ja-dff288fe08874c83bdcb2697e3694404.ecs.us-east-1.on.aws",
+    "https://public.example", "http://192.168.1.10:8000",
+    "http://127.0.0.1.public.example:8000", "https://user:private@127.0.0.1:8000",
+  ])("does not discover or send developer credentials to %s", async (api) => {
+    native.api = api;
+    const request = vi.fn().mockResolvedValue(Response.json({ developer_login: true }));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess, supportsDeveloperLogin } = await import("./privateAccess");
+    expect(await supportsDeveloperLogin()).toBe(false);
+    await expect(privateAccess.developerSignIn("synthetic passphrase")).rejects.toThrow("developer_login_unavailable");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each(["ios", "android"])("does not expose local login on a physical %s client", async (os) => {
+    native.os = os;
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    expect(await (await import("./privateAccess")).supportsDeveloperLogin()).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("requires the local backend to explicitly advertise support (%s)", async (supported) => {
+    const request = vi.fn().mockResolvedValue(Response.json({ developer_login: supported }));
+    vi.stubGlobal("fetch", request);
+    const { supportsDeveloperLogin } = await import("./privateAccess");
+    expect(await supportsDeveloperLogin()).toBe(supported);
+    expect(request).toHaveBeenCalledWith("http://127.0.0.1:8000/auth/capabilities", expect.objectContaining({ redirect: "error", cache: "no-store" }));
+  });
+
+  it("fails closed on errors, malformed capability responses and a stalled request", async () => {
+    const { supportsDeveloperLogin } = await import("./privateAccess");
+    const request = vi.fn().mockRejectedValueOnce(new Error("network"))
+      .mockResolvedValueOnce(Response.json({ developer_login: "true" }))
+      .mockResolvedValueOnce(Response.json({ developer_login: true }, { status: 503 }));
+    vi.stubGlobal("fetch", request);
+    for (let i = 0; i < 3; i++) expect(await supportsDeveloperLogin()).toBe(false);
+    vi.useFakeTimers();
+    let signal!: AbortSignal;
+    request.mockImplementation((_url, init) => { signal = init.signal; return new Promise(() => {}); });
+    const result = supportsDeveloperLogin();
+    await vi.advanceTimersByTimeAsync(2001);
+    expect(await result).toBe(false);
+    expect(signal.aborted).toBe(true);
+  });
+
+  it("exchanges a passcode for the usual in-memory browser token without retaining the passcode", async () => {
+    const request = vi.fn().mockResolvedValue(Response.json({ access_token: "developer-fixture-token", principal: "developer-fixture", expires_in_seconds: 1800 }));
+    const logger = vi.spyOn(console, "log");
+    const storage = { setItem: vi.fn() };
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("fetch", request);
+    const { privateAccess, authenticatedFetch } = await import("./privateAccess");
+    await privateAccess.developerSignIn("  synthetic passphrase  ");
+    const [url, init] = request.mock.calls[0];
+    expect(url).toBe("http://127.0.0.1:8000/auth/developer");
+    expect(JSON.parse(init.body)).toEqual({ passcode: "  synthetic passphrase  " });
+    expect(init.redirect).toBe("error");
+    expect(privateAccess.token()).toBe("developer-fixture-token");
+    expect(privateAccess.principal()).toBe("developer-fixture");
+    request.mockResolvedValue(new Response("ok"));
+    await authenticatedFetch("http://127.0.0.1:8000/chat");
+    expect(request.mock.calls[1][1].headers.get("Authorization")).toBe("Bearer developer-fixture-token");
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(native.set).not.toHaveBeenCalled();
+    expect(logger).not.toHaveBeenCalled();
+    logger.mockRestore();
+  });
+
+  it("rate limiting is distinguishable and a rejected passcode grants no access", async () => {
+    const request = vi.fn().mockResolvedValueOnce(new Response("private response omitted", { status: 429 }))
+      .mockResolvedValueOnce(new Response("private response omitted", { status: 401 }));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await expect(privateAccess.developerSignIn("synthetic passphrase")).rejects.toThrow("developer_login_limited");
+    await expect(privateAccess.developerSignIn("synthetic passphrase")).rejects.toThrow("enrollment_failed");
+    expect(privateAccess.ready()).toBe(false);
+  });
+
+  it("sign out cancels an in-flight developer login", async () => {
+    let resolve!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((done) => { resolve = done; })));
+    const { privateAccess } = await import("./privateAccess");
+    const pending = privateAccess.developerSignIn("synthetic passphrase");
+    const rejected = expect(pending).rejects.toThrow("enrollment_cancelled");
+    await privateAccess.signOut();
+    resolve(Response.json({ access_token: "stale-fixture", principal: "fixture", expires_in_seconds: 1800 }));
+    await rejected;
+    expect(privateAccess.ready()).toBe(false);
+  });
 });
 afterEach(() => {
   vi.useRealTimers();
