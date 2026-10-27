@@ -191,10 +191,11 @@ export function useFoundationSession(persona: VoicePersonaId) {
                 (frame) => {
                   try {
                     clock.observe(frame as CaptureFrame);
+                    onBuffer();
                   } catch (e) {
                     clockFailure = diagnosticFailure(e, "clock_comparison_unavailable");
+                    onBuffer(new Error(clockFailure));
                   }
-                  onBuffer();
                 },
                 audioOwnerKey,
               );
@@ -212,9 +213,12 @@ export function useFoundationSession(persona: VoicePersonaId) {
                 player.addListener("playbackStatusUpdate", callback);
               },
               dispose: () => {
-                player.removeAllListeners("playbackStatusUpdate");
-                player.pause();
-                player.remove();
+                try {
+                  player.removeAllListeners("playbackStatusUpdate");
+                } finally {
+                  try { player.pause(); }
+                  finally { player.remove(); }
+                }
               },
             };
           },
