@@ -12,6 +12,8 @@ import type {
   RecognitionFinal,
   RecognitionHandlers,
 } from "./foundationScribeClient";
+import type { LocationReply } from "../tools/location";
+import { toolLabels, type ToolDisplay, type ToolName } from "../tools/types";
 
 export type FoundationPhase =
   | "idle"
@@ -30,6 +32,9 @@ export type FoundationSnapshot = {
   turns: DialogueTurn[];
   identity: TurnIdentity;
   diagnostics: Record<string, unknown>;
+  toolStatus: string;
+  toolResults: Record<number, ToolDisplay[]>;
+  locationRequest: { request_id: string; acquiring: boolean } | null;
 };
 export type Recognizer = {
   connect: () => Promise<void>;
@@ -54,6 +59,8 @@ export type Backend = {
   ) => void;
   cancel: (generation: number) => void;
   ack: (generation: number, sequence: number) => void;
+  contextResponse?: (identity: TurnIdentity, requestId: string, result: LocationReply) => void;
+  ackPlaces?: (identity: TurnIdentity, refs: string[]) => void;
   close: () => void;
 };
 export type Output = {
@@ -66,6 +73,7 @@ export type Output = {
   diagnostic?: () => unknown;
 };
 export type ControllerDependencies = {
+  location?: (signal: AbortSignal) => Promise<LocationReply>;
   now?: () => number;
   outputMode?: "completed_mp3" | "pcm_24000";
   capture: {
@@ -130,6 +138,11 @@ export class FoundationController {
   private readonly now: () => number;
   private readonly observers = new Set<() => void>();
   private watchdog: ReturnType<typeof setInterval> | null = null;
+  private locationRequest: { request_id: string; id: TurnIdentity; expiresAt: number; acquiring: boolean } | null = null;
+  private locationAbort: AbortController | null = null;
+  private activeTools = new Set<ToolName>();
+  private toolResults: Record<number, ToolDisplay[]> = {};
+  private toolMetrics: { name: ToolName; phase: string; duration_ms: number }[] = [];
   constructor(private readonly deps: ControllerDependencies) {
     this.now = deps.now ?? (() => performance.now());
     this.output = deps.output({
@@ -184,6 +197,9 @@ export class FoundationController {
       wanted: this.wanted,
       turns: this.conversation.snapshot(),
       identity: this.identity(),
+      toolStatus: this.activeTools.size ? toolLabels[[...this.activeTools][0]] : "",
+      toolResults: { ...this.toolResults },
+      locationRequest: this.locationRequest ? { request_id: this.locationRequest.request_id, acquiring: this.locationRequest.acquiring } : null,
       diagnostics: {
         capture: this.clock.summary,
         capture_ready: this.captureReady,
@@ -195,6 +211,7 @@ export class FoundationController {
         terminal_traces: [...this.terminals],
         interruption: "manual_only_no_verified_echo_control",
         last_failure: this.error || null,
+        tools: [...this.toolMetrics],
       },
     };
   }
@@ -525,6 +542,11 @@ export class FoundationController {
     response?: string,
   ) {
     if (!this.current) return;
+    this.clearLocation();
+    this.activeTools.clear();
+    if (response === undefined) this.toolResults[this.utterance] = [];
+    const retained = new Set(this.conversation.snapshot().map(turn => turn.id));
+    for (const id of Object.keys(this.toolResults)) if (!retained.has(Number(id))) delete this.toolResults[Number(id)];
     this.response = response ?? "";
     this.outputStarted = false;
     this.audioSequence = 0;
@@ -553,13 +575,37 @@ export class FoundationController {
   private event(e: FoundationEvent) {
     if (!this.isCurrent(e)) return;
     this.progressAt = this.now();
-    if (e.type === "progress") {
+    if (e.type === "context.request") {
+      if (this.locationRequest) return;
+      this.locationRequest = { request_id: e.request_id, id: { ...this.current! }, expiresAt: this.now() + 30000, acquiring: false };
+      this.emit();
+    } else if (e.type === "context.closed") {
+      if (this.locationRequest?.request_id === e.request_id) this.clearLocation();
+      this.trace?.mark("location_wait_duration", "provider_duration", e.duration_ms);
+      this.emit();
+    } else if (e.type === "tool.status") {
+      if (e.phase === "started") this.activeTools.add(e.name);
+      else this.activeTools.delete(e.name);
+      this.toolMetrics.push({ name: e.name, phase: e.phase, duration_ms: e.duration_ms });
+      if (this.toolMetrics.length > 36) this.toolMetrics.shift();
+      this.emit();
+    } else if (e.type === "tool.result") {
+      const results = this.toolResults[this.utterance] ?? [];
+      if (results.length >= 6) { this.fail("tool_result_bound"); return; }
+      this.toolResults[this.utterance] = [...results, e.result];
+      if (e.result.kind === "places") {
+        try { this.backend?.ackPlaces?.(this.current!, e.result.places.map(place => place.ref)); }
+        catch { this.fail("context_transport_failed"); return; }
+      }
+      this.emit();
+    } else if (e.type === "progress") {
+      const stage = e.tool_round === undefined ? e.stage : `${e.stage}_${e.tool_round}`;
       if (e.server_trace_id) this.trace?.linkServer(e.server_trace_id);
       if (e.server_elapsed_ms !== null)
-        this.trace?.mark(e.stage, "server_elapsed", e.server_elapsed_ms);
+        this.trace?.mark(stage, "server_elapsed", e.server_elapsed_ms);
       if (e.provider_duration_ms !== undefined)
         this.trace?.mark(
-          `${e.stage}_duration`,
+          `${stage}_duration`,
           "provider_duration",
           e.provider_duration_ms,
         );
@@ -660,6 +706,8 @@ export class FoundationController {
     this.conversation.update(this.utterance, this.response, "delivered");
     this.terminal("delivered");
     this.current = null;
+    this.clearLocation();
+    this.activeTools.clear();
     this.outputStarted = false;
     this.continuation = null;
     this.rearm();
@@ -706,6 +754,8 @@ export class FoundationController {
     this.generate(turn.user, "voice", true, turn.assistant);
   }
   private cancelGeneration(reason: string) {
+    this.clearLocation();
+    this.activeTools.clear();
     if (this.current) {
       const id = this.current;
       this.current = null;
@@ -768,6 +818,8 @@ export class FoundationController {
   newConversation() {
     void this.stop();
     this.conversation.clear();
+    this.toolResults = {};
+    this.toolMetrics = [];
     this.emit();
   }
   private armWatchdog() {
@@ -776,6 +828,8 @@ export class FoundationController {
   }
   tick() {
     const now = this.now();
+    if (this.locationRequest && now >= this.locationRequest.expiresAt)
+      this.answerLocation({ status: "timeout", fix: null, location: null });
     if (
       this.wanted &&
       this.captureStarted &&
@@ -813,5 +867,41 @@ export class FoundationController {
       now - this.progressAt > deadlines.generationProgress
     )
       this.fail("generation_progress_timeout");
+  }
+
+  private clearLocation() {
+    this.locationAbort?.abort();
+    this.locationAbort = null;
+    this.locationRequest = null;
+  }
+  private answerLocation(result: LocationReply) {
+    const request = this.locationRequest;
+    if (!request || !this.isCurrent(request.id)) return;
+    this.clearLocation();
+    try { this.backend?.contextResponse?.(request.id, request.request_id, result); }
+    catch { this.fail("context_transport_failed"); }
+    this.progressAt = this.now();
+    this.emit();
+  }
+  async shareLocation() {
+    const request = this.locationRequest;
+    if (!request || request.acquiring || !this.isCurrent(request.id)) return;
+    request.acquiring = true;
+    const abort = new AbortController();
+    this.locationAbort = abort;
+    this.emit();
+    let result: LocationReply;
+    try {
+      result = this.deps.location ? await this.deps.location(abort.signal) : { status: "unavailable", fix: null, location: null };
+    } catch { result = { status: "unavailable", fix: null, location: null }; }
+    if (!abort.signal.aborted && this.locationRequest === request && this.isCurrent(request.id)) this.answerLocation(result);
+  }
+  locationPlace(place: string) {
+    place = place.trim();
+    if (place.length >= 2 && place.length <= 200)
+      this.answerLocation({ status: "named_location", location: place, fix: null });
+  }
+  declineLocation() {
+    this.answerLocation({ status: "denied", fix: null, location: null });
   }
 }

@@ -30,6 +30,7 @@ import { FOUNDATION_BUILD_INFO } from "../foundationBuildInfo";
 import { privateAccess } from "../privateAccess";
 import { CaptureClock } from "./captureClock";
 import { diagnosticFailure } from "./diagnosticFailure";
+import { getCurrentLocation } from "../tools/location";
 
 const owner = new AudioSessionOwner({
   permission: async () => {
@@ -63,6 +64,7 @@ export function useFoundationSession(persona: VoicePersonaId) {
     EXPERIMENTAL_PCM_OUTPUT && nativeAudio !== null && Platform.OS === "ios";
   if (!controllerRef.current)
     controllerRef.current = new FoundationController({
+      location: getCurrentLocation,
       outputMode: pcmEnabled ? "pcm_24000" : "completed_mp3",
       capture: {
         start: async (onBuffer) => {
@@ -264,6 +266,9 @@ export function useFoundationSession(persona: VoicePersonaId) {
     retryText: () => controller.retryText(persona),
     retryDelivery: () => controller.retryDelivery(),
     newConversation: () => controller.newConversation(),
+    shareLocation: () => controller.shareLocation(),
+    locationPlace: (place: string) => controller.locationPlace(place),
+    declineLocation: () => controller.declineLocation(),
     isolate,
     cancelHarness: () => harnessAbort.current?.abort(),
   };

@@ -23,6 +23,8 @@ from streaming_tts import synthesize_phrase_streaming
 from progressive_tts import progressive_pcm
 from voice_personas import VoicePersonaId
 from llm import v2_model, LLMConfigurationError
+from tools_v0.registry import ToolContext, ToolMemory
+from tools_v0.device_context import ContextResponse, LocationBridge, PlaceReferences
 
 router = APIRouter()
 logger = logging.getLogger("jarvis.foundation")
@@ -69,7 +71,7 @@ def identity(turn):
     }
 
 
-async def generate(turn: Turn, persona, output, send, acknowledgements: asyncio.Queue):
+async def generate(turn: Turn, persona, output, send, acknowledgements: asyncio.Queue, tool_context=None):
     started = time.monotonic()
     trace_id = uuid4().hex
     phrases: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
@@ -156,11 +158,8 @@ async def generate(turn: Turn, persona, output, send, acknowledgements: asyncio.
                 await phrases.put(phrase)
         else:
             await progress("model_request_started")
-            source = assistant_text(
-                [m.model_dump() for m in turn.history]
-                + [{"role": "user", "content": turn.transcript}],
-                turn.mode,
-            )
+            messages = [m.model_dump() for m in turn.history] + [{"role": "user", "content": turn.transcript}]
+            source = assistant_text(messages, turn.mode, tool_context=tool_context) if tool_context is not None else assistant_text(messages, turn.mode)
             pending = asyncio.create_task(anext(source))
             first = True
             first_phrase_started = time.monotonic()
@@ -224,6 +223,8 @@ async def generate(turn: Turn, persona, output, send, acknowledgements: asyncio.
         )
         outcome = "failed"
     finally:
+        if tool_context is not None:
+            await tool_context.close()
         logger.info(
             json.dumps(
                 {
@@ -233,6 +234,7 @@ async def generate(turn: Turn, persona, output, send, acknowledgements: asyncio.
                     "outcome": outcome,
                     "server_elapsed_ms": round((time.monotonic() - started) * 1000, 1),
                     "audio_bytes": bytes_sent,
+                    **({"tool_calls": tool_context.calls, "tools": tool_context.metrics, "tool_timing": tool_context.timings} if tool_context is not None else {}),
                 }
             )
         )
@@ -257,6 +259,10 @@ async def voice_v3(websocket: WebSocket):
     active_generation = 0
     epoch = None
     acknowledgements: asyncio.Queue[int] = asyncio.Queue(maxsize=64)
+    tool_memory = ToolMemory()
+    location_bridge = None
+    context = None
+    context_identity = None
     try:
         async with work_slot(principal, 1):
             while True:
@@ -315,6 +321,16 @@ async def voice_v3(websocket: WebSocket):
                         continue
                     if session is None:
                         raise ValueError()
+                    if kind == "context.result":
+                        response = ContextResponse.model_validate(message)
+                        if location_bridge is not None:
+                            location_bridge.resolve(response)
+                        continue
+                    if kind == "tool.references":
+                        accepted = PlaceReferences.model_validate(message)
+                        if context is not None and context_identity is not None and all(getattr(accepted, key) == value for key, value in context_identity.items()):
+                            context.acknowledge_places(accepted.refs)
+                        continue
                     if kind == "cancel" and set(message) == {"type", "generation_id"}:
                         if type(message["generation_id"]) is not int or not 1 <= message["generation_id"] <= 9007199254740991:
                             raise ValueError()
@@ -355,6 +371,16 @@ async def voice_v3(websocket: WebSocket):
                     epoch = turn.session_epoch
                     active_generation = turn.generation_id
                     acknowledgements = asyncio.Queue(maxsize=64)
+                    context = None
+                    context_identity = None
+                    if os.getenv("JARVIS_TOOLS_ENABLED") == "true" and turn.type == "user_turn":
+                        location_bridge = LocationBridge(identity(turn), send)
+                        async def tool_event(kind, _identity=identity(turn), **fields):
+                            await send({"type": kind, **_identity, **fields})
+                        context = ToolContext(principal, tool_memory, tool_event, location_bridge.request)
+                        context_identity = identity(turn)
+                    else:
+                        location_bridge = None
                     task = asyncio.create_task(
                         generate(
                             turn,
@@ -362,6 +388,7 @@ async def voice_v3(websocket: WebSocket):
                             session.output,
                             send,
                             acknowledgements,
+                            context,
                         )
                     )
                 except (ValidationError, ValueError, TypeError):

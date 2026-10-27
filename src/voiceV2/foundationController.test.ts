@@ -42,6 +42,7 @@ function harness(overrides: Partial<ControllerDependencies> = {}) {
     cancel = vi.fn(),
     send = vi.fn(),
     commit = vi.fn();
+  const contextResponse = vi.fn(), ackPlaces = vi.fn();
   const output = {
     begin: vi.fn(),
     enqueue: vi.fn(),
@@ -66,6 +67,8 @@ function harness(overrides: Partial<ControllerDependencies> = {}) {
         request,
         cancel,
         ack: vi.fn(),
+        contextResponse,
+        ackPlaces,
         close: vi.fn(),
       };
     },
@@ -96,6 +99,8 @@ function harness(overrides: Partial<ControllerDependencies> = {}) {
     cancel,
     send,
     commit,
+    contextResponse,
+    ackPlaces,
     output,
     backends,
     recognizers,
@@ -123,6 +128,58 @@ afterEach(() => {
   vi.useRealTimers();
 });
 describe("foundation session integration with external resources replaced", () => {
+  it.each(["text", "voice"])("requires explicit location approval for a %s turn and keeps GPS out of diagnostics", async (mode) => {
+    const location = vi.fn(async () => ({ status: "granted" as const, fix: { latitude: 40.79, longitude: -77.86, accuracy: 80, timestamp: Date.now() }, location: null }));
+    const h = harness({ location });
+    const reply = h.contextResponse;
+    if (mode === "voice") { await h.controller.start("nova"); h.final("What is the weather near me?"); }
+    else await h.controller.sendText("What is the weather near me?", "nova");
+    const id = h.controller.snapshot().identity;
+    h.emit({ type: "context.request", request_id: "a".repeat(32), capability: "location" });
+    expect(location).not.toHaveBeenCalled();
+    expect(h.controller.snapshot().locationRequest).not.toBeNull();
+    await h.controller.shareLocation();
+    expect(location).toHaveBeenCalledOnce();
+    expect(reply).toHaveBeenCalledWith(id, "a".repeat(32), expect.objectContaining({ status: "granted" }));
+    expect(JSON.stringify(h.controller.snapshot().diagnostics)).not.toMatch(/40\.79|77\.86|latitude|longitude/);
+    await h.controller.stop();
+  });
+  it("ignores late GPS and tool results after Stop and a new generation", async () => {
+    let resolve!: (value: { status: "granted"; fix: { latitude: number; longitude: number; accuracy: number; timestamp: number }; location: null }) => void;
+    const location = vi.fn(() => new Promise<value>((done) => { resolve = done; }));
+    type value = { status: "granted"; fix: { latitude: number; longitude: number; accuracy: number; timestamp: number }; location: null };
+    const h = harness({ location });
+    const reply = h.contextResponse;
+    await h.controller.sendText("Check weather near me", "nova");
+    const old = h.controller.snapshot().identity;
+    h.emit({ type: "context.request", request_id: "a".repeat(32), capability: "location" });
+    const pending = h.controller.shareLocation();
+    h.controller.interrupt();
+    await h.controller.sendText("What is two plus two?", "nova");
+    resolve({ status: "granted", fix: { latitude: 40.79, longitude: -77.86, accuracy: 80, timestamp: Date.now() }, location: null });
+    await pending;
+    h.emit({ type: "tool.result", name: "get_current_location", result: { kind: "location", status: "granted", location: null, message: "fixture", sources: [] } }, old);
+    expect(reply).not.toHaveBeenCalled();
+    expect(h.controller.snapshot().locationRequest).toBeNull();
+    expect(h.controller.snapshot().toolResults[h.controller.snapshot().identity.utterance_id]).toEqual([]);
+    await h.controller.stop();
+  });
+  it("uses an explicit city alternative without GPS and drives progress from actual tool events", async () => {
+    const location = vi.fn();
+    const h = harness({ location });
+    const reply = h.contextResponse;
+    await h.controller.sendText("Check the weather", "nova");
+    h.emit({ type: "tool.status", name: "get_weather", phase: "started", duration_ms: 0 });
+    expect(h.controller.snapshot().toolStatus).toBe("Checking weather…");
+    h.emit({ type: "context.request", request_id: "b".repeat(32), capability: "location" });
+    h.controller.locationPlace("Paris, France");
+    expect(reply).toHaveBeenCalledWith(expect.any(Object), "b".repeat(32), { status: "named_location", location: "Paris, France", fix: null });
+    location.mockClear();
+    h.emit({ type: "tool.status", name: "get_weather", phase: "completed", duration_ms: 700 });
+    expect(h.controller.snapshot().toolStatus).toBe("");
+    expect(location).not.toHaveBeenCalled();
+    await h.controller.stop();
+  });
   it("clears abandoned voice partials when typing and assigns a fresh next voice identity", async () => {
     const h = harness();
     await h.controller.start("nova");

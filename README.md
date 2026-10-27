@@ -175,6 +175,10 @@ environment variable or the production Docker entrypoint.
 
 ## Current architecture
 
+Read-only [Tools V0](docs/tools-v0.md) adds optional weather, approved foreground
+location, Google Maps MCP search/routes and bounded place follow-ups to the
+shared text/voice foundation. See its setup, licensing, validation and limits.
+
 ```text
 Expo app
   -> POST /chat + bounded prior turns

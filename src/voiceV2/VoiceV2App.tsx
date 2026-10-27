@@ -25,6 +25,7 @@ import { DIAGNOSTICS_ENABLED } from "./foundationConfig";
 import type { FoundationPhase } from "./foundationController";
 import type { IsolationMode } from "./audioIsolation";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
+import { LocationApproval, ToolResults } from "../tools/ToolResults";
 
 const labels: Record<FoundationPhase, string> = {
   idle: "Ready when you are",
@@ -254,7 +255,7 @@ export function VoiceV2App() {
                 </>
               ) : null}
               <Text accessibilityLiveRegion="polite" style={styles.status}>
-                {labels[voice.phase]}
+                {voice.toolStatus || labels[voice.phase]}
               </Text>
             </View>
             {voice.turns.map((turn) => (
@@ -281,11 +282,15 @@ export function VoiceV2App() {
                     ) : null}
                   </View>
                 ) : null}
+                <ToolResults results={voice.toolResults[turn.id] ?? []} />
               </View>
             ))}
             {voice.partial ? (
               <Text style={styles.live}>{voice.partial}</Text>
             ) : null}
+            {voice.locationRequest ? <LocationApproval key={voice.locationRequest.request_id}
+              acquiring={voice.locationRequest.acquiring} onShare={() => void voice.shareLocation()}
+              onPlace={voice.locationPlace} onDecline={voice.declineLocation} /> : null}
             {voice.phase === "listening" &&
             voice.turns.at(-1)?.input === "voice" &&
             voice.turns.at(-1)?.assistant &&
@@ -318,6 +323,7 @@ export function VoiceV2App() {
             ) : null}
           </ScrollView>
           <View style={styles.controls}>
+            {!active && ["thinking", "buffering"].includes(voice.phase) ? <Button label="Stop reply" onPress={voice.interrupt} disabled={blocked} /> : null}
             {!active ? (
               <Button
                 label="Start conversation"
@@ -372,7 +378,7 @@ export function VoiceV2App() {
           </View>
           <View style={styles.footer}>
             <Text style={styles.note}>
-              Typed replies appear here. Voice replies are spoken.
+              Typed replies appear here. Voice replies are spoken. Google Maps may support answers; detailed sources appear with the reply.
             </Text>
             <Pressable
               accessibilityRole="button"

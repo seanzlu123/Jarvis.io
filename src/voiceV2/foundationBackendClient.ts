@@ -4,17 +4,24 @@ import { bounded, deadlines } from "./foundationConfig";
 import type { TurnIdentity } from "./foundationTrace";
 import type { ConversationMessage } from "../conversationMemory";
 import type { VoicePersonaId } from "../voicePersonas";
+import { toolNames, validToolDisplay, type ToolName, type ToolDisplay } from "../tools/types";
+import type { LocationReply } from "../tools/location";
 
 export type FoundationEvent = TurnIdentity &
   (
     | { type: "text.delta"; delta: string }
     | { type: "text.done" | "cancelled" }
+    | { type: "context.request"; request_id: string; capability: "location" }
+    | { type: "context.closed"; request_id: string; duration_ms: number }
+    | { type: "tool.status"; name: ToolName; phase: "started" | "completed" | "failed"; duration_ms: number }
+    | { type: "tool.result"; name: ToolName; result: ToolDisplay }
     | { type: "done"; audio_count: number }
     | {
         type: "progress";
         stage: string;
         server_elapsed_ms: number | null;
         provider_duration_ms?: number;
+        tool_round?: number;
         server_trace_id?: string;
       }
     | { type: "error"; code: string; message: string }
@@ -39,6 +46,8 @@ const stages = new Set([
   "tts_provider_first_byte",
   "audio_sent",
   "tts_audio_usable",
+  "tool_selection", "tool_result_processing", "tool_additional_model_first_delta", "location_waiting",
+  "tool_execution_started",
 ]);
 export function validateFoundationEvent(
   value: unknown,
@@ -55,6 +64,10 @@ export function validateFoundationEvent(
   )
     return false;
   switch (e.type) {
+    case "context.request": return typeof e.request_id === "string" && /^[a-f0-9]{32}$/.test(e.request_id) && e.capability === "location";
+    case "context.closed": return typeof e.request_id === "string" && /^[a-f0-9]{32}$/.test(e.request_id) && typeof e.duration_ms === "number" && Number.isFinite(e.duration_ms) && e.duration_ms >= 0 && e.duration_ms <= 90000;
+    case "tool.status": return toolNames.includes(e.name as ToolName) && ["started", "completed", "failed"].includes(e.phase as string) && typeof e.duration_ms === "number" && Number.isFinite(e.duration_ms) && e.duration_ms >= 0 && e.duration_ms <= 90000;
+    case "tool.result": return toolNames.includes(e.name as ToolName) && validToolDisplay(e.result) && e.result.kind === ({ get_weather: "weather", get_current_location: "location", search_places: "places", compute_routes: "route" } as const)[e.name as ToolName];
     case "text.delta":
       return (
         typeof e.delta === "string" &&
@@ -81,6 +94,7 @@ export function validateFoundationEvent(
       return (
         typeof e.stage === "string" &&
         stages.has(e.stage) &&
+        (e.tool_round === undefined || (Number.isInteger(e.tool_round) && (e.tool_round as number) >= 1 && (e.tool_round as number) <= 4)) &&
         (e.server_trace_id === undefined ||
           (typeof e.server_trace_id === "string" &&
             /^[a-f0-9]{32}$/.test(e.server_trace_id))) &&
@@ -247,6 +261,12 @@ export class FoundationBackendClient {
     try {
       this.send({ type: "cancel", generation_id: generation });
     } catch {}
+  }
+  contextResponse(identity: TurnIdentity, request_id: string, result: LocationReply) {
+    this.send({ type: "context.result", ...identity, request_id, result });
+  }
+  ackPlaces(identity: TurnIdentity, refs: string[]) {
+    this.send({ type: "tool.references", ...identity, refs });
   }
   ack(generation: number, sequence: number) {
     this.send({

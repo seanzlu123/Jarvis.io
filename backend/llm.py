@@ -153,6 +153,7 @@ async def stream_openai_reply(
     mode: ChatMode = "voice",
     *,
     model: str | None = None,
+    tool_context=None,
 ) -> AsyncIterator[str]:
     """Yield provider-neutral text deltas from the Responses API."""
     selected_model = model or v2_model()
@@ -166,6 +167,20 @@ async def stream_openai_reply(
         "reasoning": {"effort": "none"},
     }
     instructions = instructions_for_mode(mode)
+    if tool_context is not None:
+        notice = tool_context.unavailable_notice(messages[-1]["content"])
+        if notice:
+            instructions = (instructions or "") + notice
+        allowed = tool_context.available(messages[-1]["content"])
+        if allowed:
+            from tools_v0.calling import stream_with_tools
+
+            async for delta in stream_with_tools(
+                _get_async_openai_client(), selected_model, messages, instructions,
+                tool_context, allowed,
+            ):
+                yield delta
+            return
     if instructions is not None:
         options["instructions"] = instructions
 
