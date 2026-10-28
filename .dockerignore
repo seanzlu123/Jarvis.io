@@ -34,6 +34,22 @@ backend/.env.*
 **/.env.*
 **/*.private.json
 **/*.private.txt
+# Alternate private env files, signing material, and local credential stores
+**/*.private.*
+**/*.env
+**/*.env.*
+**/*.pem
+**/*.key
+**/*.p8
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.keystore
+**/*.mobileprovision
+**/id_rsa
+**/id_ed25519
+**/.ssh/
+**/.aws/
 dist*
 patches
 modules

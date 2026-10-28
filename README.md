@@ -18,6 +18,8 @@ through the TTS route to generate and play Jarvis speech.
 
 ## Run locally
 
+For hosted backend setup, see [Render deployment](docs/render-deployment.md).
+
 ### Prerequisites
 
 - Node.js 22.13.x or newer and npm (Expo SDK 57)
