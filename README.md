@@ -167,6 +167,13 @@ voice policy, and `reasoning.effort=none`. It reports text TTFT, full response
 time, and character counts, plus a non-streaming Gemini reference when configured.
 It does not measure full voice TTFA.
 
+## Private sign in
+
+For hosted/iPhone use, [permanent private login](docs/permanent-private-login.md)
+uses one privately chosen passphrase and SecureStore session renewal for up to
+90 days. Render stores only the password verifier. Enrollment remains available
+for operator recovery; see the guide for setup and migration.
+
 ## Reusable local developer sign in
 
 For daily Mac/Windows browser development, use the optional loopback-only backend

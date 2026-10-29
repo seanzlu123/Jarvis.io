@@ -14,6 +14,8 @@ from starlette.responses import JSONResponse
 
 ISSUER = "jarvis-private"
 ACCESS_SECONDS = 1800
+DEVICE_SECONDS = 90 * 24 * 60 * 60
+DEVICE_AUDIENCE = "jarvis-device"
 MAX_BODY = 3 * 1024 * 1024
 _used_enrollment: dict[str, float] = {}
 _requests: dict[str, deque[float]] = defaultdict(deque)
@@ -65,6 +67,14 @@ def verify(token: str, audience: str = "jarvis") -> dict:
             or not 1 <= len(claims["jti"]) <= 128
             or type(claims["iat"]) is not int
             or type(claims["exp"]) is not int
+            or claims["aud"] != audience
+            or claims["iat"] < 0
+            or claims["exp"] <= claims["iat"]
+            or claims["exp"] - claims["iat"] > {
+                "jarvis": ACCESS_SECONDS,
+                "jarvis-enrollment": 600,
+                DEVICE_AUDIENCE: DEVICE_SECONDS,
+            }.get(audience, ACCESS_SECONDS)
         ):
             raise ValueError()
         return claims
@@ -169,6 +179,14 @@ class PrivateAccessMiddleware:
             elif scope["path"] == "/auth/enroll":
                 signing_key()
                 charge("enrollment:" + str(scope.get("client", ("unknown",))[0]), 10)
+                limit = 4096
+            elif scope["path"] in {"/auth/private-login", "/auth/refresh"}:
+                signing_key()
+                # Charge on the ASGI event loop, before parsing or expensive KDF
+                # work. Existing cardinality/concurrency bounds still apply.
+                login = scope["path"] == "/auth/private-login"
+                client = scope.get("client") or ("unknown",)
+                charge(("private-login:" if login else "refresh:") + str(client[0]), 5 if login else 60)
                 limit = 4096
             else:
                 signing_key()

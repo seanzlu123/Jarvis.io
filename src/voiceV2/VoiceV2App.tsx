@@ -26,6 +26,7 @@ import type { FoundationPhase } from "./foundationController";
 import type { IsolationMode } from "./audioIsolation";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { LocationApproval, ToolResults } from "../tools/ToolResults";
+import { privateAccess } from "../privateAccess";
 
 const labels: Record<FoundationPhase, string> = {
   idle: "Ready when you are",
@@ -123,6 +124,15 @@ export function VoiceV2App() {
     const text = composer;
     setComposer("");
     void voice.sendText(text);
+  }
+  async function signOut() {
+    try {
+      await privateAccess.signOut();
+    } catch {
+      Alert.alert("Sign out incomplete",
+        "This session is closed, but the saved sign-in could not be removed. Keep the app open and try again before closing it.",
+        [{ text: "Try again", onPress: () => void signOut() }]);
+    }
   }
   async function openVoiceLab() {
     if (labPending.current || testing) return;
@@ -380,6 +390,7 @@ export function VoiceV2App() {
             <Text style={styles.note}>
               Typed replies appear here. Voice replies are spoken. Google Maps may support answers; detailed sources appear with the reply.
             </Text>
+            <View style={styles.accountActions}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="New conversation"
@@ -389,6 +400,11 @@ export function VoiceV2App() {
             >
               <Text style={styles.clearText}>New conversation</Text>
             </Pressable>
+            <Pressable accessibilityRole="button" accessibilityLabel="Sign out"
+              style={styles.clear} onPress={() => void signOut()}>
+              <Text style={styles.clearText}>Sign out</Text>
+            </Pressable>
+            </View>
           </View>
           {diagnostics ? (
             <Modal
@@ -573,6 +589,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#0b121c",
   },
   footer: { paddingHorizontal: 24, paddingBottom: 8, alignItems: "center" },
+  accountActions: { flexDirection: "row", alignItems: "center" },
   note: { color: "#899caf", fontSize: 12, lineHeight: 19 },
   clear: { minHeight: 44, justifyContent: "center", paddingHorizontal: 12 },
   clearText: { color: "#9aadbf", fontSize: 12 },

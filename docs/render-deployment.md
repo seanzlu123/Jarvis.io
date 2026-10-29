@@ -39,6 +39,7 @@ environment files or use secret build arguments in the Dockerfile.
 | `OPENAI_API_KEY` | Server-side provider secret |
 | `ELEVENLABS_API_KEY` | Server-side provider secret |
 | `JARVIS_AUTH_SIGNING_KEY` | New high-entropy server signing secret, at least 32 bytes |
+| `JARVIS_PRIVATE_LOGIN_HASH` | Backend-only encoded verifier from the [private login helper](permanent-private-login.md); never the plaintext passphrase |
 | `JARVIS_LLM_PROVIDER` | `openai` |
 | `JARVIS_V2_OPENAI_MODEL` | `gpt-6-luna` |
 | `ELEVENLABS_V2_TTS_MODEL` | `eleven_flash_v2_5` |
@@ -49,8 +50,9 @@ Provider secrets stay server-side. Never place provider or signing secrets in
 `EXPO_PUBLIC_*`; those values are embedded in the client. Only the public HTTPS
 backend URL belongs in `EXPO_PUBLIC_API_BASE_URL`.
 
-Use the [private enrollment procedure](foundation-technical-notes.md#private-access-setup)
-for production authentication. Reusable local developer login is loopback-only
+Use [permanent private login](permanent-private-login.md) for normal iPhone
+authentication; retain the [private enrollment procedure](foundation-technical-notes.md#private-access-setup)
+for operator recovery. Reusable local developer login is loopback-only
 development tooling, not production authentication; the normal Docker entrypoint
 does not activate it, including through developer-login environment variables.
 For browser clients, also configure `JARVIS_BROWSER_ORIGINS` with the exact trusted

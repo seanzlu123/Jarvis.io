@@ -16,6 +16,7 @@ from voice_v3 import router as voice_v3_router
 from auth import PrivateAccessMiddleware, origins, enroll
 from starlette.concurrency import run_in_threadpool
 from developer_auth import MAX_PASSCODE_BYTES, developer_access
+from private_login import MAX_PASSPHRASE_BYTES, private_login, refresh_access
 
 #Load environment variables from .env file
 load_dotenv()
@@ -61,6 +62,33 @@ def authentication_capabilities(request: Request):
     except HTTPException:
         available = False
     return JSONResponse({"developer_login": available}, headers={"Cache-Control": "no-store"})
+
+
+async def private_credential(request: Request, name: str, maximum: int) -> str:
+    # Validation errors must never echo submitted passphrases/device tokens.
+    try:
+        payload = await request.json()
+        if (not isinstance(payload, dict) or set(payload) != {name}
+                or not isinstance(payload[name], str)
+                or not 1 <= len(payload[name].encode("utf-8")) <= maximum):
+            raise ValueError()
+        return payload[name]
+    except (ValueError, TypeError, UnicodeError):
+        raise HTTPException(401, "Private access could not be verified.") from None
+
+
+@app.post("/auth/private-login")
+async def private_sign_in(request: Request):
+    code = await private_credential(request, "code", MAX_PASSPHRASE_BYTES)
+    result = await run_in_threadpool(private_login, code)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/auth/refresh")
+async def private_refresh(request: Request):
+    token = await private_credential(request, "device_token", 3500)
+    result = refresh_access(token)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/auth/developer")

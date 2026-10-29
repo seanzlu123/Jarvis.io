@@ -128,6 +128,7 @@ describe("local developer sign in", () => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 describe("private testing credential lifecycle", () => {
   it("ignores restored credentials that arrive after a newer enrollment", async () => {
@@ -273,5 +274,334 @@ describe("private testing credential lifecycle", () => {
       "Bearer fixture-access",
     );
     expect(privateAccess.ready()).toBe(false);
+  });
+});
+
+describe("permanent private login and device refresh", () => {
+  const passphrase = "  synthetic permanent passphrase  ";
+  function reply(extra: Record<string, unknown> = {}) {
+    return { access_token: "fixture-access", principal: "fixture-principal", expires_in_seconds: 1800,
+      device_token: "fixture-device-secret", device_expires_in_seconds: 7776000, ...extra };
+  }
+  function stored(extra: Record<string, unknown> = {}) {
+    return JSON.stringify({ token: "fixture-access", principal: "fixture-principal", expires: Date.now() + 1800_000,
+      deviceToken: "fixture-device-secret", deviceExpires: Date.now() + 7776000_000,
+      apiBase: native.api, ...extra });
+  }
+
+  it("uses the permanent login endpoint and persists both credentials only in SecureStore", async () => {
+    const request = vi.fn().mockResolvedValue(Response.json(reply()));
+    const storage = { setItem: vi.fn() };
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("sessionStorage", storage);
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    expect(request).toHaveBeenCalledWith("https://fixture.invalid/auth/private-login", expect.objectContaining({
+      redirect: "error", cache: "no-store", body: JSON.stringify({ code: passphrase }),
+    }));
+    expect(privateAccess.token()).toBe("fixture-access");
+    const [key, serialized] = native.set.mock.calls[0];
+    expect(key).toBe("jarvis.private.access.v1");
+    const value = JSON.parse(serialized);
+    expect(value.deviceToken).toBe("fixture-device-secret");
+    expect(value.deviceExpires - value.expires).toBe(7776000_000 - 1800_000);
+    expect(value.apiBase).toBe(native.api);
+    expect(serialized).not.toContain(passphrase);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it("keeps browser access and device proofs in memory only", async () => {
+    native.os = "web";
+    vi.useFakeTimers();
+    const request = vi.fn().mockResolvedValueOnce(Response.json(reply()))
+      .mockResolvedValueOnce(Response.json(reply({ access_token: "renewed-browser" })));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    await vi.advanceTimersByTimeAsync(1800_001);
+    expect(await privateAccess.freshToken()).toBe("renewed-browser");
+    expect(native.set).not.toHaveBeenCalled();
+    expect(native.get).not.toHaveBeenCalled();
+  });
+
+  it("restores an unexpired stored device session without prompting or network work", async () => {
+    native.get.mockResolvedValue(stored());
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.restore();
+    expect(privateAccess.ready()).toBe(true);
+    expect(privateAccess.principal()).toBe("fixture-principal");
+    expect(privateAccess.restoring()).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([null, "expired-access"])("launch refreshes a valid device session with absent/expired access (%s)", async (token) => {
+    native.get.mockResolvedValue(stored({ token, expires: Date.now() - 1 }));
+    const request = vi.fn().mockResolvedValue(Response.json(reply({ access_token: "restored-access" })));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.restore();
+    expect(privateAccess.ready()).toBe(true);
+    expect(privateAccess.token()).toBe("restored-access");
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toBe("https://fixture.invalid/auth/refresh");
+    expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({ device_token: "fixture-device-secret" });
+    expect(JSON.parse(native.set.mock.calls[0][1]).deviceToken).toBe("fixture-device-secret");
+  });
+
+  it("logs out by removing both proofs, identity and SecureStore session", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(reply())));
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    await privateAccess.signOut();
+    expect(native.remove).toHaveBeenCalledWith("jarvis.private.access.v1");
+    expect(privateAccess.ready()).toBe(false);
+    expect(privateAccess.principal()).toBeNull();
+    await expect(privateAccess.freshToken()).rejects.toThrow("private_access_required");
+  });
+
+  it.each([401, 403, 200])("invalid refresh removes device proof and returns to login (%s)", async (status) => {
+    native.get.mockResolvedValue(stored({ expires: Date.now() - 1 }));
+    const request = vi.fn().mockResolvedValue(status === 200 ? Response.json({ ...reply(), principal: "unexpected-principal" })
+      : new Response("private response must be hidden", { status }));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.restore();
+    expect(privateAccess.ready()).toBe(false);
+    expect(privateAccess.principal()).toBeNull();
+    expect(native.remove).toHaveBeenCalled();
+    expect(privateAccess.restoring()).toBe(false);
+  });
+
+  it.each(["expired-device", "other-backend"])("does not send unusable stored credentials (%s)", async (kind) => {
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    native.get.mockResolvedValue(kind === "expired-device"
+      ? stored({ token: null, expires: 0, deviceExpires: Date.now() - 1 })
+      : stored({ apiBase: "https://other-fixture.invalid" }));
+    await privateAccess.restore();
+    expect(privateAccess.ready()).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("refreshes proactively before expiry and before opening a long voice session", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn().mockResolvedValueOnce(Response.json(reply()))
+      .mockResolvedValue(Response.json(reply({ access_token: "renewed-access" })));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(await privateAccess.freshToken(21 * 60_000)).toBe("renewed-access");
+    await vi.advanceTimersByTimeAsync(29 * 60_000 + 1000);
+    privateAccess.expire();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    expect(privateAccess.ready()).toBe(true);
+  });
+
+  it("shares one refresh among concurrent expired-access requests", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn().mockResolvedValueOnce(Response.json(reply()));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess, authenticatedFetch } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    await vi.advanceTimersByTimeAsync(1800_001);
+    let finish!: (value: Response) => void;
+    request.mockImplementation((url) => url.endsWith("/auth/refresh")
+      ? new Promise<Response>((resolve) => { finish = resolve; }) : Promise.resolve(new Response("ok")));
+    const first = authenticatedFetch("https://fixture.invalid/chat");
+    const second = authenticatedFetch("https://fixture.invalid/tts");
+    expect(request.mock.calls.filter(([url]) => url.endsWith("/auth/refresh"))).toHaveLength(1);
+    finish(Response.json(reply({ access_token: "shared-refreshed-access" })));
+    await Promise.all([first, second]);
+    for (const [url, init] of request.mock.calls.slice(2)) {
+      expect(url).not.toContain("fixture-device-secret");
+      expect(init.headers.get("Authorization")).toBe("Bearer shared-refreshed-access");
+    }
+  });
+
+  it("does not resurrect a device session when refresh completes after logout", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn().mockResolvedValueOnce(Response.json(reply()));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    await vi.advanceTimersByTimeAsync(1800_001);
+    let finish!: (value: Response) => void;
+    request.mockImplementation(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    const refresh = privateAccess.freshToken();
+    const failed = expect(refresh).rejects.toThrow("private_access_required");
+    await privateAccess.signOut();
+    finish(Response.json(reply({ access_token: "stale-refresh" })));
+    await failed;
+    expect(privateAccess.principal()).toBeNull();
+    expect(privateAccess.ready()).toBe(false);
+    expect(native.set).toHaveBeenCalledTimes(1);
+  });
+
+  it("a newer login wins over a stale refresh response", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn().mockResolvedValueOnce(Response.json(reply()));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    await vi.advanceTimersByTimeAsync(1800_001);
+    let finish!: (value: Response) => void;
+    request.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    const refresh = privateAccess.freshToken();
+    const failed = expect(refresh).rejects.toThrow("private_access_required");
+    request.mockResolvedValue(Response.json(reply({ access_token: "new-login", device_token: "new-device", principal: "new-principal" })));
+    await privateAccess.signIn("new synthetic passphrase");
+    finish(Response.json(reply({ access_token: "stale-refresh" })));
+    await failed;
+    expect(privateAccess.token()).toBe("new-login");
+    expect(privateAccess.principal()).toBe("new-principal");
+  });
+
+  it("preserves the stored device proof after transient refresh failure and retries on next launch", async () => {
+    native.get.mockResolvedValue(stored({ expires: Date.now() - 1 }));
+    const request = vi.fn().mockRejectedValueOnce(new Error("raw-network-secret"));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.restore();
+    expect(privateAccess.ready()).toBe(false);
+    expect(native.remove).not.toHaveBeenCalled();
+    request.mockResolvedValue(Response.json(reply({ access_token: "recovered-access" })));
+    await privateAccess.restore();
+    expect(privateAccess.token()).toBe("recovered-access");
+  });
+
+  it("refreshes future access after a 401 without replaying paid requests", async () => {
+    const request = vi.fn().mockResolvedValueOnce(Response.json(reply()))
+      .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
+      .mockResolvedValueOnce(Response.json(reply({ access_token: "after-401" })));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess, authenticatedFetch } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    await expect(authenticatedFetch("https://fixture.invalid/chat", { method: "POST" })).rejects.toThrow("private_access_required");
+    expect(privateAccess.token()).toBe("after-401");
+    expect(request.mock.calls.filter(([url]) => url.endsWith("/chat"))).toHaveLength(1);
+  });
+
+  it("serializes logout deletion after a pending SecureStore write", async () => {
+    const events: string[] = [];
+    let finish!: () => void;
+    native.set.mockImplementation(() => new Promise<void>((resolve) => { events.push("write-start"); finish = resolve; }));
+    native.remove.mockImplementation(async () => { events.push("delete"); });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(reply())));
+    const { privateAccess } = await import("./privateAccess");
+    const signingIn = privateAccess.signIn(passphrase);
+    const failed = expect(signingIn).rejects.toThrow("enrollment_cancelled");
+    await vi.waitFor(() => expect(events).toEqual(["write-start"]));
+    const signingOut = privateAccess.signOut();
+    expect(privateAccess.ready()).toBe(false);
+    finish();
+    await Promise.all([failed, signingOut]);
+    expect(events).toEqual(["write-start", "delete"]);
+  });
+
+  it("fails a permanent login safely if SecureStore cannot save the device proof", async () => {
+    native.set.mockRejectedValue(new Error("raw-keychain-credential"));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(reply())));
+    const { privateAccess } = await import("./privateAccess");
+    await expect(privateAccess.signIn(passphrase)).rejects.toThrow("secure_storage_unavailable");
+    expect(privateAccess.ready()).toBe(false);
+    expect(privateAccess.principal()).toBeNull();
+    expect(native.remove).toHaveBeenCalled();
+  });
+
+  it("reports throttling and redacts raw server/network details", async () => {
+    const request = vi.fn().mockResolvedValueOnce(new Response("private verifier and supplied passphrase", { status: 429 }))
+      .mockRejectedValueOnce(new Error("raw private verifier and passphrase"));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await expect(privateAccess.signIn(passphrase)).rejects.toThrow("private_login_limited");
+    await expect(privateAccess.signIn(passphrase)).rejects.toThrow(/^enrollment_failed$/);
+    expect(privateAccess.ready()).toBe(false);
+  });
+
+  it("does not expose credentials through diagnostics or console output", async () => {
+    const logs = [vi.spyOn(console, "log"), vi.spyOn(console, "warn"), vi.spyOn(console, "error")];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(reply())));
+    const { privateAccess } = await import("./privateAccess");
+    const { FoundationTrace } = await import("./voiceV2/foundationTrace");
+    await privateAccess.signIn(passphrase);
+    const diagnostic = JSON.stringify(new FoundationTrace({ session_epoch: 1, utterance_id: 1,
+      commit_sequence: 1, generation_id: 1 }).snapshot());
+    for (const secret of [passphrase, "fixture-access", "fixture-device-secret"]) {
+      expect(diagnostic).not.toContain(secret);
+      expect(JSON.stringify(privateAccess)).not.toContain(secret);
+    }
+    for (const log of logs) expect(log).not.toHaveBeenCalled();
+  });
+
+  it("cannot restore a logged-out session before queued keychain deletion finishes", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(reply())));
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    native.get.mockResolvedValue(stored());
+    let finish!: () => void;
+    native.remove.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const logout = privateAccess.signOut();
+    await privateAccess.restore();
+    expect(native.get).not.toHaveBeenCalled();
+    expect(privateAccess.ready()).toBe(false);
+    expect(privateAccess.principal()).toBeNull();
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    finish();
+    await logout;
+  });
+
+  it("does not let a late restore overwrite logout", async () => {
+    let finish!: (value: string) => void;
+    native.get.mockImplementation(() => new Promise<string>((resolve) => { finish = resolve; }));
+    const { privateAccess } = await import("./privateAccess");
+    const restoring = privateAccess.restore();
+    await privateAccess.signOut();
+    finish(stored());
+    await restoring;
+    expect(privateAccess.ready()).toBe(false);
+    expect(privateAccess.principal()).toBeNull();
+  });
+
+  it("rejects an obsolete refresh after its SecureStore write overlaps a newer login", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn().mockResolvedValueOnce(Response.json(reply()));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    await vi.advanceTimersByTimeAsync(1800_001);
+    let finish!: () => void;
+    native.set.mockClear();
+    native.set.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    request.mockResolvedValueOnce(Response.json(reply({ access_token: "refreshed-old-session" })));
+    const obsolete = privateAccess.freshToken().then(() => "unexpected-success", (error) => error.message);
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    request.mockResolvedValueOnce(Response.json(reply({ access_token: "replacement-access",
+      device_token: "replacement-device", principal: "replacement-principal" })));
+    const signingIn = privateAccess.signIn("replacement synthetic passphrase");
+    await vi.waitFor(() => expect(privateAccess.principal()).toBe("replacement-principal"));
+    finish();
+    await signingIn;
+    expect(await obsolete).toBe("private_access_required");
+    expect(privateAccess.token()).toBe("replacement-access");
+  });
+
+  it("reports failed SecureStore logout deletion without exposing its error and allows retry", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(reply())));
+    const { privateAccess } = await import("./privateAccess");
+    await privateAccess.signIn(passphrase);
+    native.remove.mockRejectedValueOnce(new Error("raw private keychain details"));
+    const result = await privateAccess.signOut().then(() => "unexpected-success", (error) => error.message);
+    expect(result).toBe("secure_storage_unavailable");
+    expect(privateAccess.ready()).toBe(false);
+    expect(privateAccess.principal()).toBeNull();
+    await privateAccess.restore();
+    expect(native.get).not.toHaveBeenCalled();
+    await privateAccess.signOut();
+    expect(native.remove).toHaveBeenCalledTimes(2);
   });
 });

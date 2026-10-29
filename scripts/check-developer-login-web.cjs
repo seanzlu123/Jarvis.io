@@ -10,6 +10,7 @@ const { chromium, expect } = require("@playwright/test");
 const root = path.resolve(__dirname, "..");
 const passcode = "synthetic browser fixture passphrase";
 const token = "synthetic-browser-access-token";
+const deviceToken = "synthetic-browser-device-token";
 
 async function serve(directory) {
   const server = http.createServer(async (req, res) => {
@@ -32,9 +33,10 @@ async function check(browser, local) {
   const build = cp.spawnSync(process.execPath, [path.join(root, "node_modules/expo/bin/cli"), "export", "--platform", "web", "--clear", "--output-dir", directory], {
     cwd: root, stdio: "inherit", env: {
       ...process.env, CI: "1", EXPO_PUBLIC_API_BASE_URL: local ? "http://127.0.0.1:8000" : "https://public.example.invalid",
-      EXPO_PUBLIC_VOICE_ENGINE: "v2", EXPO_PUBLIC_DIAGNOSTICS: "false", EXPO_PUBLIC_EXPERIMENTAL_PCM_OUTPUT: "false",
+      EXPO_NO_DOTENV: "1", EXPO_PUBLIC_VOICE_ENGINE: "v2", EXPO_PUBLIC_DIAGNOSTICS: "true", EXPO_PUBLIC_EXPERIMENTAL_PCM_OUTPUT: "false",
       JARVIS_AUTH_SIGNING_KEY: sentinel, JARVIS_DEV_PASSCODE: sentinel,
       JARVIS_DEV_PASSCODE_HASH: sentinel,
+      JARVIS_PRIVATE_LOGIN_HASH: sentinel,
     },
   });
   assert.equal(build.status, 0, "Expo auth validation export failed");
@@ -52,7 +54,12 @@ async function check(browser, local) {
   let status = 401;
   let discoveryRequests = 0;
   let developerRequests = 0;
+  let privateRequests = 0;
   try {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "clipboard", { configurable: true,
+        value: { writeText: async (text) => { window.__authReport = text; } } });
+    });
     await page.route("**/auth/capabilities", (route) => {
       discoveryRequests++;
       return route.fulfill({ json: { developer_login: available } });
@@ -64,6 +71,14 @@ async function check(browser, local) {
       return route.fulfill({ status, json: status === 200 ? { access_token: token, principal: "browser-fixture", expires_in_seconds: 1800 } : { detail: "Synthetic failure" } });
     });
     await page.route("**/auth/enroll", (route) => route.fulfill({ json: { access_token: token, principal: "browser-fixture", expires_in_seconds: 1800 } }));
+    await page.route("**/auth/private-login", (route) => {
+      privateRequests++;
+      assert.deepEqual(route.request().postDataJSON(), { code: passcode });
+      return route.fulfill({ status, json: status === 200
+        ? { access_token: token, principal: "browser-fixture", expires_in_seconds: 1800,
+          device_token: deviceToken, device_expires_in_seconds: 7776000 }
+        : { detail: "Synthetic failure" } });
+    });
     await page.goto(serving.url);
     await expect(page.getByRole("textbox", { name: "Private access code" })).toBeVisible();
     // Wait for the bounded discovery effect, including the unsupported case.
@@ -89,14 +104,41 @@ async function check(browser, local) {
       await expect(page.getByRole("button", { name: "Developer sign in", exact: true })).toHaveCount(0);
       assert.equal(discoveryRequests, 0);
       assert.equal(developerRequests, 0);
-      await page.getByRole("textbox", { name: "Private access code" }).fill("synthetic enrollment");
+      // Enrollment remains an explicit recovery path; reload clears browser-only access.
+      await page.getByRole("button", { name: "Use an enrollment recovery code", exact: true }).click();
+      await page.getByRole("textbox", { name: "Enrollment recovery code" }).fill("synthetic enrollment");
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await expect(page.getByText("What’s on your mind?")).toBeVisible();
+      await page.reload();
+      const input = page.getByRole("textbox", { name: "Private access code", exact: true });
+      for (const failure of [401, 429]) {
+        status = failure;
+        await input.fill(passcode);
+        await page.getByRole("button", { name: "Continue", exact: true }).click();
+        await expect(page.getByRole("alert")).toHaveText(failure === 429
+          ? "Too many attempts. Wait a minute, then try again."
+          : "Could not sign in. Check your private passphrase and connection.");
+        await expect(input).toHaveValue("");
+      }
+      status = 200;
+      await input.fill(passcode);
     }
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByText("What’s on your mind?")).toBeVisible();
     const stored = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
-    assert(!stored.includes(passcode) && !stored.includes(token));
+    assert(!stored.includes(passcode) && !stored.includes(token) && !stored.includes(deviceToken));
+    await page.getByRole("button", { name: "Open Diagnostics", exact: true }).click();
+    await page.getByRole("button", { name: "Copy / share report", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.__authReport)).toBeTruthy();
+    const report = await page.evaluate(() => window.__authReport);
+    for (const secret of [passcode, token, deviceToken, sentinel]) assert(!report.includes(secret), "Credential entered diagnostic export");
+    await page.getByRole("button", { name: "Close Diagnostics", exact: true }).click();
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await expect(page.getByRole("textbox", { name: "Private access code", exact: true })).toBeVisible();
+    await expect(page.getByText("What’s on your mind?")).not.toBeVisible();
+    if (!local) assert.equal(privateRequests, 3);
     assert.deepEqual(errors, []);
-    console.log(`PASS ${local ? "local developer sign in, failures and throttling UX" : "public backend hides developer sign in and preserves enrollment"}; backend secrets absent from bundle.`);
+    console.log(`PASS ${local ? "local developer sign in, failures and throttling UX" : "permanent private login, failures, throttling and enrollment recovery"}; browser credentials stay in memory, diagnostic export and bundle contain no secrets.`);
   } finally {
     await page.close();
     await new Promise((resolve) => serving.server.close(resolve));

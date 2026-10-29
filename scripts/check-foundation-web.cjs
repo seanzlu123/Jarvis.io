@@ -131,12 +131,14 @@ async function exercise(browser, directory, internal) {
       }
       window.WebSocket = MockSocket;
     });
-    await page.route("**/auth/enroll", (route) =>
+    await page.route("**/auth/private-login", (route) =>
       route.fulfill({
         json: {
           access_token: "mock-short-lived-access-not-a-real-credential",
           expires_in_seconds: 1800,
           principal: "fixture-principal",
+          device_token: "mock-device-secret-not-a-real-credential",
+          device_expires_in_seconds: 7776000,
         },
       }),
     );

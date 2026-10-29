@@ -156,8 +156,11 @@ export class FoundationBackendClient {
     const url = new URL(API_BASE_URL);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.pathname = `${url.pathname.replace(/\/$/, "")}/voice/v3`;
-    const token = privateAccess.token();
     this.closed = false;
+    // A socket can live for twenty minutes and is authenticated once. Obtain
+    // enough access lifetime before opening; never replay/reconnect voice work.
+    const token = await privateAccess.freshToken(21 * 60_000);
+    if (this.closed) throw new Error("backend_cancelled");
     const ready = new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(url.toString());
       this.socket = socket;

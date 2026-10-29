@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+const auth = vi.hoisted(() => ({ fresh: vi.fn(async () => "fixture-short-lived-access") }));
 vi.mock("../apiConfig", () => ({
   API_BASE_URL: "http://fixture.invalid:8000",
 }));
 vi.mock("../privateAccess", () => ({
-  privateAccess: { token: () => "fixture-short-lived-access" },
+  privateAccess: { token: () => "fixture-short-lived-access", freshToken: auth.fresh },
   authenticatedFetch: () =>
     Promise.resolve(Response.json({ token: "fixture-provider-token" })),
 }));
@@ -66,6 +67,7 @@ async function readyScribe() {
 afterEach(() => {
   Socket.instances = [];
   Socket.created = null;
+  auth.fresh.mockReset().mockResolvedValue("fixture-short-lived-access");
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -202,6 +204,7 @@ describe("real provider adapters at mocked network boundary", () => {
       error = vi.fn();
     const client = new FoundationBackendClient(event, error);
     const pending = client.connect("nova", "completed_mp3");
+    await Promise.resolve();
     const socket = Socket.instances.at(-1)!;
     socket.readyState = 1;
     socket.onopen?.();
@@ -213,6 +216,7 @@ describe("real provider adapters at mocked network boundary", () => {
       output: "completed_mp3",
     });
     await pending;
+    expect(auth.fresh).toHaveBeenCalledWith(21 * 60_000);
     socket.emit({ type: "audio", generation_id: 1 });
     expect(error).toHaveBeenCalledWith("backend_protocol_invalid");
     expect(event).not.toHaveBeenCalled();
@@ -223,6 +227,7 @@ describe("real provider adapters at mocked network boundary", () => {
     const error = vi.fn();
     const client = new FoundationBackendClient(() => {}, error);
     const pending = client.connect("nova", "completed_mp3");
+    await Promise.resolve();
     const socket = Socket.instances.at(-1)!;
     socket.readyState = 1;
     socket.emit({
@@ -237,6 +242,18 @@ describe("real provider adapters at mocked network boundary", () => {
     error.mockClear();
     socket.onerror?.();
     expect(error).not.toHaveBeenCalled();
+  });
+  it("does not open a socket if cancelled while renewing access", async () => {
+    vi.stubGlobal("WebSocket", Socket);
+    let finish!: (token: string) => void;
+    auth.fresh.mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }));
+    const client = new FoundationBackendClient(() => {}, () => {});
+    const connecting = client.connect("nova", "completed_mp3");
+    const failure = expect(connecting).rejects.toThrow("backend_cancelled");
+    client.close();
+    finish("fresh-fixture-access");
+    await failure;
+    expect(Socket.instances).toHaveLength(0);
   });
 });
 describe("recognition fixture acceptance (provider timing evidence, not acoustic accuracy)", () => {

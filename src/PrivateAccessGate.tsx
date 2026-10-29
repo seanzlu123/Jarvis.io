@@ -116,6 +116,8 @@ export function PrivateAccessGate({
   const [offline, setOffline] = useState(false);
   const [developerAvailable, setDeveloperAvailable] = useState(false);
   const [developerMode, setDeveloperMode] = useState(false);
+  const [recoveryMode, setRecoveryMode] = useState(false);
+  const [restoring, setRestoring] = useState(Platform.OS !== "web" && !privateAccess.ready());
   useEffect(() => {
     let active = true;
     void supportsDeveloperLogin().then((available) => {
@@ -127,9 +129,15 @@ export function PrivateAccessGate({
     return () => { active = false; };
   }, [ready]);
   useEffect(() => {
-    const unsubscribe = privateAccess.subscribe(() =>
-      setReady(privateAccess.ready()),
-    );
+    const unsubscribe = privateAccess.subscribe(() => {
+      setReady(privateAccess.ready());
+      setRestoring(privateAccess.restoring());
+      if (!privateAccess.ready() && privateAccess.principal() === null) {
+        setDeveloperMode(false);
+        setRecoveryMode(false);
+        setCode("");
+      }
+    });
     void privateAccess.restore();
     const timer = setInterval(() => {
       privateAccess.expire();
@@ -141,21 +149,26 @@ export function PrivateAccessGate({
     };
   }, []);
   async function signIn() {
-    if (busy || !code.trim()) return;
+    if (busy || restoring || !code.trim()) return;
     setBusy(true);
     setError("");
     try {
       if (developerMode) await privateAccess.developerSignIn(code);
-      else await privateAccess.enroll(code);
+      else if (recoveryMode) await privateAccess.enroll(code);
+      else await privateAccess.signIn(code);
       setCode("");
     } catch (failure) {
       setCode("");
       setError(
-        developerMode
-          ? failure instanceof Error && failure.message === "developer_login_limited"
+        failure instanceof Error && failure.message === "secure_storage_unavailable"
+          ? "Could not securely save your sign-in. Unlock your device and try again."
+          : failure instanceof Error && ["developer_login_limited", "private_login_limited"].includes(failure.message)
             ? "Too many attempts. Wait a minute, then try again."
-            : "Could not sign in. Check your developer passcode and local backend."
-          : "That code could not be used. Ask for a fresh private access code.",
+            : developerMode
+              ? "Could not sign in. Check your developer passcode and local backend."
+              : recoveryMode
+                ? "That recovery code could not be used. Ask for a fresh enrollment code."
+                : "Could not sign in. Check your private passphrase and connection.",
       );
     } finally {
       setBusy(false);
@@ -177,9 +190,10 @@ export function PrivateAccessGate({
             <Text style={styles.brand}>Jarvis</Text>
             <Text style={styles.title}>{"Your assistant,\nwithin reach."}</Text>
             <Text style={styles.copy}>
-              {developerMode
+              {restoring ? "Restoring your secure sign-in…" : developerMode
                 ? "Use your developer passcode with the backend running locally on this computer."
-                : "Enter your private access code to begin."}
+                : recoveryMode ? "Enter a short-lived enrollment code from your operator."
+                  : "Enter your permanent private passphrase to begin."}
             </Text>
             {developerAvailable ? (
               <View style={styles.loginOptions}>
@@ -188,8 +202,8 @@ export function PrivateAccessGate({
                     key={String(developer)}
                     accessibilityRole="button"
                     accessibilityState={{ selected: developerMode === developer }}
-                    disabled={busy}
-                    onPress={() => { setDeveloperMode(developer); setCode(""); setError(""); }}
+                    disabled={busy || restoring}
+                    onPress={() => { setDeveloperMode(developer); setRecoveryMode(false); setCode(""); setError(""); }}
                     style={styles.loginOption}
                   >
                     <Text style={developerMode === developer ? styles.selectedOption : styles.copy}>
@@ -200,26 +214,26 @@ export function PrivateAccessGate({
               </View>
             ) : null}
             <TextInput
-              accessibilityLabel={developerMode ? "Developer passcode" : "Private access code"}
-              placeholder={developerMode ? "Developer passcode" : "Private access code"}
+              accessibilityLabel={developerMode ? "Developer passcode" : recoveryMode ? "Enrollment recovery code" : "Private access code"}
+              placeholder={developerMode ? "Developer passcode" : recoveryMode ? "Enrollment recovery code" : "Private access code"}
               placeholderTextColor="#78869c"
               secureTextEntry
               autoCapitalize="none"
               autoCorrect={false}
               value={code}
               onChangeText={setCode}
-              editable={!busy}
+              editable={!busy && !restoring}
               style={styles.input}
               onSubmitEditing={() => void signIn()}
             />
             <Pressable
               accessibilityRole="button"
-              disabled={busy || !code.trim()}
+              disabled={busy || restoring || !code.trim()}
               onPress={() => void signIn()}
               style={styles.button}
             >
               <Text style={styles.buttonText}>
-                {busy ? "Connecting…" : "Continue"}
+                {restoring ? "Restoring sign-in…" : busy ? "Connecting…" : "Continue"}
               </Text>
             </Pressable>
             {error ? (
@@ -229,9 +243,15 @@ export function PrivateAccessGate({
             ) : null}
             <View>
               <Text style={styles.note}>
-                Private testing • access expires after 30 minutes
+                {recoveryMode || developerMode ? "Private testing • session access" : Platform.OS === "web"
+                  ? "Private testing • signed in for this browser session"
+                  : "Stay signed in on this device for up to 90 days"}
               </Text>
             </View>
+            <Pressable accessibilityRole="button" disabled={busy || restoring}
+              onPress={() => { setRecoveryMode(!recoveryMode); setDeveloperMode(false); setCode(""); setError(""); }}>
+              <Text style={styles.copy}>{recoveryMode ? "Use permanent private code" : "Use an enrollment recovery code"}</Text>
+            </Pressable>
             {DIAGNOSTICS_ENABLED ? (
               <Pressable
                 accessibilityRole="button"

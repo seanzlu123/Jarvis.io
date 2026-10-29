@@ -113,12 +113,10 @@ export function useFoundationSession(persona: VoicePersonaId) {
     });
     let principal = privateAccess.principal();
     const authSubscription = privateAccess.subscribe(() => {
+      const currentPrincipal = privateAccess.principal();
+      if (principal && principal !== currentPrincipal) controller.newConversation();
+      principal = currentPrincipal;
       if (!privateAccess.ready()) void controller.stop();
-      else {
-        if (principal && principal !== privateAccess.principal())
-          controller.newConversation();
-        principal = privateAccess.principal();
-      }
     });
     const nativeSubscription = nativeAudio?.addListener(
       "audioEnvironment",

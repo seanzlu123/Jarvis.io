@@ -73,7 +73,8 @@ async function serve() {
       };
     });
     await page.goto(site.url);
-    await page.getByRole("textbox", { name: "Private access code" }).fill(ready.proof);
+    await page.getByRole("button", { name: "Use an enrollment recovery code", exact: true }).click();
+    await page.getByRole("textbox", { name: "Enrollment recovery code" }).fill(ready.proof);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByText("What’s on your mind?")).toBeVisible();
     const send = async text => {

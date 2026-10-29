@@ -73,6 +73,11 @@ The ledger retains at most six turns and 12,000 total characters, including assi
 
 ## Private access setup
 
+For normal hosted/iPhone use, follow [permanent private login](permanent-private-login.md):
+one private passphrase, a backend-only PBKDF2 verifier, and a SecureStore device
+credential that renews 30-minute access automatically for up to 90 days. The
+enrollment instructions below remain available for operator recovery.
+
 For daily same-computer browser development, see
 [reusable local developer login](local-developer-login.md). Its explicit launcher
 reuses the access JWT and resource controls described here. The instructions
