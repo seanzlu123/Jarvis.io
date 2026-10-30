@@ -1,3 +1,4 @@
+const { openDiagnostics } = require("./product-web-helpers.cjs");
 // Actual rendered Expo/controller/ASGI/Responses-tool-loop integration.
 // Model and Maps are synthetic. Weather is real only with --live-weather.
 const assert = require("node:assert/strict");
@@ -123,7 +124,7 @@ async function serve() {
     await page.getByRole("button", { name: "Don’t share location", exact: true }).click();
     await expect(page.getByText(/^Location wasn't shared/)).toBeVisible();
     assert.equal(await page.evaluate(() => window.__gpsCalls), gpsBeforeMath);
-    await page.getByRole("button", { name: "Open Diagnostics", exact: true }).click();
+    await openDiagnostics(page);
     await page.getByRole("button", { name: "Copy / share report", exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.__report)).toBeTruthy();
     const report = await page.evaluate(() => window.__report);

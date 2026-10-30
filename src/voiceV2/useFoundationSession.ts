@@ -261,13 +261,22 @@ export function useFoundationSession(persona: VoicePersonaId) {
     },
     start: () =>
       harnessAbort.current ? Promise.resolve() : controller.start(persona),
-    stop: () => controller.stop(),
+    stop: async () => {
+      await controller.stop();
+      setSnapshot(controller.snapshot());
+    },
     submit: () => controller.submit(),
     interrupt: () => controller.interrupt(),
     sendText: (text: string) => controller.sendText(text, persona),
     retryText: () => controller.retryText(persona),
     retryDelivery: () => controller.retryDelivery(),
-    newConversation: () => controller.newConversation(),
+    newConversation: () => {
+      controller.newConversation();
+      // Publish cleared history with product identity rather than waiting for
+      // the subscription's streaming throttle.
+      setSnapshot(controller.snapshot());
+      return controller.snapshot().identity.session_epoch;
+    },
     shareLocation: () => controller.shareLocation(),
     locationPlace: (place: string) => controller.locationPlace(place),
     declineLocation: () => controller.declineLocation(),

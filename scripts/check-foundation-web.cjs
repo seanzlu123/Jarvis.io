@@ -1,3 +1,4 @@
+const { openConversationActions, openDiagnostics } = require("./product-web-helpers.cjs");
 // Real rendered product UI; authentication/provider responses are mocked.
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -109,8 +110,9 @@ async function exercise(browser, directory, internal) {
                   data: JSON.stringify({
                     ...id,
                     type: "text.delta",
-                    delta:
-                      "You can find your saved notes in the blue notebook.",
+                    delta: e.transcript === "Old conversation pending"
+                      ? "Late answer from the previous conversation."
+                      : "You can find your saved notes in the blue notebook.",
                   }),
                 }),
               250,
@@ -172,18 +174,33 @@ async function exercise(browser, directory, internal) {
       .fill("mock-enrollment");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByText("What’s on your mind?")).toBeVisible();
+    await page.getByRole("button", { name: "Open Chats", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Chats", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Open conversation: New conversation", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText("Jarvis product redesign", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Open Personal Brain", exact: true }).click();
+    await expect(page.getByText("Your Brain is not available yet.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add memory", exact: true })).toBeDisabled();
+    await page.getByRole("button", { name: "What do you know about me?", exact: true }).click();
+    await expect(page.getByText("Brain summary", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Close Brain summary", exact: true }).click();
+    await page.getByRole("button", { name: "Close Personal Brain", exact: true }).click();
+    await page.getByRole("button", { name: "Open Chats", exact: true }).click();
+    await page.getByRole("button", { name: "Open conversation: New conversation", exact: true }).click();
+    await expect(page.getByText("What’s on your mind?")).toBeVisible();
+    assert.equal(await page.evaluate(() => window.__requests.length), 0);
     await expect(
-      page.getByRole("button", { name: "Start conversation", exact: true }),
+      page.getByRole("button", { name: "Start voice mode", exact: true }),
     ).toBeVisible();
-    await fs.mkdir("docs/foundation-screenshots", { recursive: true });
+    await fs.mkdir("dist/product-checks/foundation-screenshots", { recursive: true });
     if (internal)
       await page.screenshot({
-        path: "docs/foundation-screenshots/internal-home.png",
+        path: "dist/product-checks/foundation-screenshots/internal-home.png",
         fullPage: true,
       });
     if (!internal)
       await page.screenshot({
-        path: "docs/foundation-screenshots/product-home.png",
+        path: "dist/product-checks/foundation-screenshots/product-home.png",
         fullPage: true,
       });
     const home = await page.locator("body").innerText();
@@ -201,9 +218,7 @@ async function exercise(browser, directory, internal) {
     );
     assert.equal(before, 1);
     if (internal) {
-      await page
-        .getByRole("button", { name: "Open Diagnostics", exact: true })
-        .click();
+      await openDiagnostics(page);
       await expect(
         page.getByText("Diagnostics", { exact: true }),
       ).toBeVisible();
@@ -216,7 +231,7 @@ async function exercise(browser, directory, internal) {
         "fixture-principal", "audio_base64", "http://", "https://", "file://"])
         assert(!exported.includes(value));
       await page.screenshot({
-        path: "docs/foundation-screenshots/side-diagnostics.png",
+        path: "dist/product-checks/foundation-screenshots/side-diagnostics.png",
         fullPage: true,
         animations: "disabled",
       });
@@ -235,7 +250,7 @@ async function exercise(browser, directory, internal) {
       await page
         .getByRole("button", { name: "Close Diagnostics", exact: true })
         .click();
-      await expect(page.getByText("Where are my notes?")).toBeVisible();
+      await expect(page.getByText("Where are my notes?", { exact: true }).last()).toBeVisible();
       assert.equal(
         await page.evaluate(
           () => window.__requests.filter((r) => r.type === "user_turn").length,
@@ -266,17 +281,19 @@ async function exercise(browser, directory, internal) {
       page.getByText("Try a connection failure", { exact: true }),
     ).toHaveCount(1);
     await expect(
-      page.getByRole("button", { name: "Start conversation", exact: true }),
+      page.getByRole("button", { name: "Start voice mode", exact: true }),
     ).toBeEnabled();
     await page
-      .getByRole("button", { name: "Start conversation", exact: true })
+      .getByRole("button", { name: "Start voice mode", exact: true })
       .click();
     await expect(
       page.getByText(
         "Voice is available in the iPhone app. You can type here.",
       ),
     ).toBeVisible();
-    await expect(page.getByText("Where are my notes?")).toBeVisible();
+    await page.getByRole("button", { name: "End voice mode", exact: true }).click();
+    await expect(page.getByText("Where are my notes?", { exact: true }).last()).toBeVisible();
+    await openConversationActions(page);
     await page
       .getByRole("button", { name: "Choose Jarvis voice", exact: true })
       .click();
@@ -284,7 +301,19 @@ async function exercise(browser, directory, internal) {
     await page
       .getByRole("button", { name: "Back to Jarvis", exact: true })
       .click();
-    await expect(page.getByText("Where are my notes?")).toBeVisible();
+    await expect(page.getByText("Where are my notes?", { exact: true }).last()).toBeVisible();
+    // Reset while A's synthetic response is in flight; its delayed callbacks
+    // must never be rendered under the new conversation's identity.
+    await page.getByRole("textbox", { name: "Message Jarvis" }).fill("Old conversation pending");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    await expect(page.getByText("What’s on your mind?")).toBeVisible();
+    await page.getByRole("textbox", { name: "Message Jarvis" }).fill("New conversation only");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page.getByText("You can find your saved notes in the blue notebook.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Old conversation pending", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Late answer from the previous conversation.", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Where are my notes?", { exact: true })).toHaveCount(0);
     assert.deepEqual(errors, []);
     console.log(
       `PASS foundation ${internal ? "internal diagnostics" : "distribution home"}: real rendered UI, mocked network; text, readiness failure, privacy and conversation retention.`,

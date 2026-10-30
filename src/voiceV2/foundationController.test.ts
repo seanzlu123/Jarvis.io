@@ -11,6 +11,7 @@ import {
 import { CAPTURE_PATCH } from "./foundationConfig";
 import type { FoundationEvent } from "./foundationBackendClient";
 import type { TurnIdentity } from "./foundationTrace";
+import { ProductNavigation } from "../product/navigation";
 
 function frame(position = 0, amplitude = 50, channels = 1): CaptureFrame {
   return {
@@ -461,6 +462,43 @@ describe("foundation session integration with external resources replaced", () =
     });
     h.controller.newConversation();
     expect(h.controller.snapshot().turns).toHaveLength(0);
+    await h.controller.stop();
+  });
+  it("product conversation activation rejects late text, tool and error events from the old session", async () => {
+    const h = harness();
+    await h.controller.sendText("Conversation A", "nova");
+    const old = h.backends.at(-1)!;
+    const oldIdentity = h.controller.snapshot().identity;
+    const navigation = new ProductNavigation("a", {
+      start: () => h.controller.start("nova"), stop: () => h.controller.stop(),
+      activate: async () => h.controller.newConversation(),
+    });
+    await navigation.activate({ id: "b", title: "B", updatedAt: 1 });
+    await h.controller.sendText("Conversation B", "nova");
+    old.event({ ...oldIdentity, type: "text.delta", delta: "Late A reply" });
+    old.event({ ...oldIdentity, type: "tool.result", name: "get_current_location", result: { kind: "location", status: "granted", location: null, message: "Late A location", sources: [] } });
+    old.event({ ...oldIdentity, type: "error", code: "turn_failed", message: "Late failure" });
+    old.error("stale_backend_error");
+    expect(h.controller.snapshot().turns.map(turn => turn.user)).toEqual(["Conversation B"]);
+    expect(h.controller.snapshot().turns[0].assistant).toBe("");
+    expect(h.controller.snapshot().error).toBe("");
+    expect(Object.values(h.controller.snapshot().toolResults).flat()).toEqual([]);
+    await h.controller.stop();
+  });
+  it("leaving product Voice mode invalidates recognizer callbacks before opening Brain", async () => {
+    const h = harness();
+    const navigation = new ProductNavigation("a", {
+      start: () => h.controller.start("nova"), stop: () => h.controller.stop(), activate: async () => {},
+    });
+    await navigation.enterVoice();
+    const old = h.recognizers.at(-1)!;
+    h.partial("In progress");
+    await navigation.open("brain");
+    old.partial("Late speech");
+    expect(navigation.snapshot().surface).toBe("brain");
+    expect(h.controller.snapshot().partial).toBe("");
+    expect(h.controller.snapshot().wanted).toBe(false);
+    expect(h.controller.snapshot().turns).toEqual([]);
     await h.controller.stop();
   });
   it("manual interruption retains the accepted user and marks delivery conservatively", async () => {

@@ -1,3 +1,4 @@
+const { openConversationActions, openDiagnostics } = require("./product-web-helpers.cjs");
 // Render actual Expo bundles for local and public backend configurations.
 // All authentication responses are synthetic; no providers/private files used.
 const assert = require("node:assert/strict");
@@ -127,12 +128,13 @@ async function check(browser, local) {
     await expect(page.getByText("What’s on your mind?")).toBeVisible();
     const stored = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
     assert(!stored.includes(passcode) && !stored.includes(token) && !stored.includes(deviceToken));
-    await page.getByRole("button", { name: "Open Diagnostics", exact: true }).click();
+    await openDiagnostics(page);
     await page.getByRole("button", { name: "Copy / share report", exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.__authReport)).toBeTruthy();
     const report = await page.evaluate(() => window.__authReport);
     for (const secret of [passcode, token, deviceToken, sentinel]) assert(!report.includes(secret), "Credential entered diagnostic export");
     await page.getByRole("button", { name: "Close Diagnostics", exact: true }).click();
+    await openConversationActions(page);
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
     await expect(page.getByRole("textbox", { name: "Private access code", exact: true })).toBeVisible();
     await expect(page.getByText("What’s on your mind?")).not.toBeVisible();

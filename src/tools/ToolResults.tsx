@@ -50,7 +50,7 @@ export function ToolResults({ results }: { results: ToolDisplay[] }) {
   </View>)}</>;
 }
 const styles = StyleSheet.create({
-  card: { padding: 16, borderWidth: 1, borderColor: "#293a50", borderRadius: 16, gap: 8 },
+  card: { padding: 16, backgroundColor: "#0b0d11", borderRadius: 16, gap: 8 },
   title: { color: "#eef6ff", fontSize: 16, fontWeight: "600" },
   copy: { color: "#aab8cc", lineHeight: 22 },
   note: { color: "#8192a8", lineHeight: 19, fontSize: 12 },
