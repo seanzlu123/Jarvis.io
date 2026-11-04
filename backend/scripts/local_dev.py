@@ -12,7 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from developer_auth import (
     DeveloperAccess, LOCAL_ORIGINS, PrivateConfigurationError, initialize,
-    load_config, loopback, private_directory,
+    DEPLOYED_ENVIRONMENT_VARIABLES, fixed_code_configuration, load_config,
+    local_developer_login_enabled, loopback, private_directory,
 )
 
 
@@ -21,7 +22,7 @@ def require_local_environment():
     # file and opt-in. A normal uvicorn main:app invocation never enables login.
     if sys.platform not in {"darwin", "win32"} or any(Path(p).exists() for p in ("/.dockerenv", "/run/.containerenv")):
         raise PrivateConfigurationError("Developer login requires a native macOS or Windows host.")
-    if any(os.getenv(name) for name in ("AWS_EXECUTION_ENV", "ECS_CONTAINER_METADATA_URI", "ECS_CONTAINER_METADATA_URI_V4", "KUBERNETES_SERVICE_HOST")):
+    if any(os.getenv(name) for name in DEPLOYED_ENVIRONMENT_VARIABLES):
         raise PrivateConfigurationError("Developer login cannot run in a deployed environment.")
 
 
@@ -39,12 +40,19 @@ def hidden_passcode() -> str:
 
 def serve(port: int):
     require_local_environment()
-    configuration = load_config()
+    if not local_developer_login_enabled():
+        raise PrivateConfigurationError("Enable JARVIS_LOCAL_DEVELOPER_LOGIN=true for local sign in.")
     # Import loads backend/.env; do not replace a conflicting existing key.
     import main
     import uvicorn
 
     existing = os.getenv("JARVIS_AUTH_SIGNING_KEY", "")
+    try:
+        configuration = load_config()
+    except FileNotFoundError:
+        # A normally configured backend can start without passphrase setup.
+        # An unsafe/corrupt existing private file still fails closed.
+        configuration = fixed_code_configuration(existing)
     if existing and not hmac.compare_digest(existing.encode(), configuration["signing_key"].encode()):
         raise PrivateConfigurationError("Backend signing key conflicts with private setup; existing keys were not changed.")
     os.environ["JARVIS_AUTH_SIGNING_KEY"] = configuration["signing_key"]

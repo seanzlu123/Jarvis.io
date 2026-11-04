@@ -181,9 +181,7 @@ async function exercise(browser, directory, internal) {
     await page.getByRole("button", { name: "Open Personal Brain", exact: true }).click();
     await expect(page.getByText("Your Brain is not available yet.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Add memory", exact: true })).toBeDisabled();
-    await page.getByRole("button", { name: "What do you know about me?", exact: true }).click();
-    await expect(page.getByText("Brain summary", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Close Brain summary", exact: true }).click();
+    await expect(page.getByRole("button", { name: "What do you know about me?", exact: true })).toBeDisabled();
     await page.getByRole("button", { name: "Close Personal Brain", exact: true }).click();
     await page.getByRole("button", { name: "Open Chats", exact: true }).click();
     await page.getByRole("button", { name: "Open conversation: New conversation", exact: true }).click();
@@ -291,6 +289,8 @@ async function exercise(browser, directory, internal) {
         "Voice is available in the iPhone app. You can type here.",
       ),
     ).toBeVisible();
+    await expect(page.getByText("Voice on iPhone", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Retry connection", exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "End voice mode", exact: true }).click();
     await expect(page.getByText("Where are my notes?", { exact: true }).last()).toBeVisible();
     await openConversationActions(page);

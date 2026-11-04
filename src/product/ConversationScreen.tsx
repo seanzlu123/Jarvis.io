@@ -1,5 +1,5 @@
-import { useRef } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import type { DialogueTurn } from "../assistantConversation";
 import type { ToolDisplay } from "../tools/types";
@@ -13,13 +13,29 @@ export function ConversationComposer({ value, onChange, onSend, onVoice, onAdd, 
   onVoice: () => void; onAdd: () => void; onStop: () => void;
   busy: boolean; disabled: boolean; contextLabel: string;
 }) {
+  const input = useRef<TextInput | null>(null);
+  const [inputHeight, setInputHeight] = useState(46);
+  function measureWebInput() {
+    if (Platform.OS !== "web" || !input.current) return;
+    // RN Web reports scrollHeight, which includes an already assigned height.
+    // Measure the intrinsic height so deleting text can also shrink the field.
+    const element = input.current as unknown as HTMLTextAreaElement;
+    const previous = element.style.height;
+    element.style.height = "auto";
+    const measured = element.scrollHeight;
+    element.style.height = previous;
+    setInputHeight(Math.max(46, Math.min(132, measured)));
+  }
+  useLayoutEffect(measureWebInput, [value]);
   const label = busy ? "Stop reply" : value.trim() ? "Send" : "Start voice mode";
   return <View style={styles.composerArea}>
     <View style={styles.composer}>
       <IconAction icon="add" label="Conversation actions" onPress={onAdd} disabled={disabled} />
-      <TextInput accessibilityLabel="Message Jarvis" placeholder="Message Jarvis" placeholderTextColor={product.muted}
+      <TextInput ref={input} accessibilityLabel="Message Jarvis" placeholder="Message Jarvis" placeholderTextColor={product.muted}
         value={value} onChangeText={onChange} onSubmitEditing={onSend} multiline numberOfLines={1} submitBehavior="submit"
-        maxLength={2000} editable={!disabled && !busy} returnKeyType="send" style={styles.input} />
+        onLayout={measureWebInput} onContentSizeChange={event => {
+          if (Platform.OS !== "web") setInputHeight(Math.max(46, Math.min(132, event.nativeEvent.contentSize.height)));
+        }} maxLength={2000} editable={!disabled && !busy} returnKeyType="send" style={[styles.input, { height: inputHeight }]} />
       <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
         onPress={busy ? onStop : value.trim() ? onSend : onVoice} style={({ pressed }) => [styles.actionTarget, (pressed || disabled) && ui.dim]}>
         <LinearGradient colors={[product.blue, product.violet]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={styles.energy}>
@@ -46,8 +62,9 @@ export function ConversationScreen({ turns, tools, notices = [], conversationId,
       onContentSizeChange={() => { if (turns.length) scroll.current?.scrollToEnd({ animated: !reducedMotion }); }}>
       <View style={styles.chips}>
         <View style={styles.chip}><Text numberOfLines={1} style={styles.chipText}>{title}</Text></View>
-        <Pressable accessibilityRole="button" accessibilityLabel="Open Personal Brain" onPress={onBrain} style={styles.brainChip}>
-          <Text style={styles.chipText}>{brainLabel}</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel="Open Personal Brain" onPress={onBrain}
+          style={({ pressed }) => [styles.brainChip, pressed && ui.dim]}>
+          <View style={styles.chip}><Text style={styles.chipText}>{brainLabel}</Text></View>
         </Pressable>
       </View>
       {switching ? <Text style={styles.placeholder}>Opening conversation…</Text> : <>
@@ -74,7 +91,7 @@ const styles = StyleSheet.create({
   content: { paddingHorizontal: 22, paddingTop: 28, paddingBottom: 24, gap: 22 },
   chips: { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" },
   chip: { backgroundColor: product.selected, borderRadius: 18, paddingHorizontal: 13, paddingVertical: 8, maxWidth: "100%" },
-  brainChip: { backgroundColor: product.selected, borderRadius: 18, paddingHorizontal: 13, minHeight: 44, justifyContent: "center" },
+  brainChip: { minHeight: 44, justifyContent: "center", maxWidth: "100%" },
   chipText: { color: product.muted, fontSize: 13, fontWeight: "500", lineHeight: 17 },
   exchange: { gap: 22 }, user: { fontSize: 20, lineHeight: 25, fontWeight: "500", color: product.text },
   answer: { gap: 12 }, assistant: { color: product.text, fontSize: 17, lineHeight: 21.25 },

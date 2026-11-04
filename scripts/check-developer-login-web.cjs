@@ -10,6 +10,11 @@ const path = require("node:path");
 const { chromium, expect } = require("@playwright/test");
 const root = path.resolve(__dirname, "..");
 const passcode = "synthetic browser fixture passphrase";
+// Test-runner input only. The fixed value stays defined once, in backend code;
+// Expo never imports this script and the browser receives only typed input.
+const developerPasscode = require("node:fs").readFileSync(path.join(root, "backend/developer_auth.py"), "utf8")
+  .match(/^LOCAL_DEVELOPMENT_PASSCODE = "([^"]+)"$/m)?.[1];
+assert(developerPasscode, "Backend local developer credential definition is missing");
 const token = "synthetic-browser-access-token";
 const deviceToken = "synthetic-browser-device-token";
 
@@ -28,12 +33,13 @@ async function serve(directory) {
   return { server, url: `http://127.0.0.1:${server.address().port}` };
 }
 
-async function check(browser, local) {
-  const directory = path.join(root, "dist", local ? "auth-local" : "auth-public");
+async function check(browser, local, development) {
+  const developer = local && development;
+  const directory = path.join(root, "dist", `auth-${local ? "local" : "public"}-${development ? "dev" : "release"}`);
   const sentinel = crypto.randomBytes(32).toString("hex");
-  const build = cp.spawnSync(process.execPath, [path.join(root, "node_modules/expo/bin/cli"), "export", "--platform", "web", "--clear", "--output-dir", directory], {
+  const build = cp.spawnSync(process.execPath, [path.join(root, "node_modules/expo/bin/cli"), "export", "--platform", "web", "--clear", "--output-dir", directory, ...(development ? ["--dev"] : [])], {
     cwd: root, stdio: "inherit", env: {
-      ...process.env, CI: "1", EXPO_PUBLIC_API_BASE_URL: local ? "http://127.0.0.1:8000" : "https://public.example.invalid",
+      ...process.env, CI: "1", EXPO_PUBLIC_API_BASE_URL: local ? "http://127.0.0.1:8000" : "https://jarvis-backend-cmyi.onrender.com",
       EXPO_NO_DOTENV: "1", EXPO_PUBLIC_VOICE_ENGINE: "v2", EXPO_PUBLIC_DIAGNOSTICS: "true", EXPO_PUBLIC_EXPERIMENTAL_PCM_OUTPUT: "false",
       JARVIS_AUTH_SIGNING_KEY: sentinel, JARVIS_DEV_PASSCODE: sentinel,
       JARVIS_DEV_PASSCODE_HASH: sentinel,
@@ -45,7 +51,7 @@ async function check(browser, local) {
     if (!relative.endsWith(".js")) continue;
     const source = await fs.readFile(path.join(directory, relative), "utf8");
     assert(!source.includes(sentinel), "A backend-only secret was embedded in the frontend bundle");
-    assert(!source.includes(passcode), "A test passcode was embedded in the frontend bundle");
+    assert(!source.includes(passcode) && !source.includes(developerPasscode), "A test/local passcode was embedded in the frontend bundle");
   }
   const serving = await serve(directory);
   const page = await browser.newPage();
@@ -67,8 +73,8 @@ async function check(browser, local) {
     });
     await page.route("**/auth/developer", (route) => {
       developerRequests++;
-      assert(local, "Public frontend sent a developer passcode");
-      assert.deepEqual(route.request().postDataJSON(), { passcode });
+      assert(developer, "Hosted or release frontend sent a developer passcode");
+      assert(route.request().postDataJSON().passcode === developerPasscode, "Typed developer credential changed in transit");
       return route.fulfill({ status, json: status === 200 ? { access_token: token, principal: "browser-fixture", expires_in_seconds: 1800 } : { detail: "Synthetic failure" } });
     });
     await page.route("**/auth/enroll", (route) => route.fulfill({ json: { access_token: token, principal: "browser-fixture", expires_in_seconds: 1800 } }));
@@ -83,23 +89,25 @@ async function check(browser, local) {
     await page.goto(serving.url);
     await expect(page.getByRole("textbox", { name: "Private access code" })).toBeVisible();
     // Wait for the bounded discovery effect, including the unsupported case.
-    if (local) await expect.poll(() => discoveryRequests).toBe(1);
+    if (developer) await expect.poll(() => discoveryRequests).toBe(1);
     await expect(page.getByRole("button", { name: "Developer sign in", exact: true })).toHaveCount(0);
     available = true;
-    await page.reload();
-    if (local) {
+    // A transient unavailable capability must recover in the same page.
+    // Reloading here used to hide the real backend-startup regression.
+    if (!developer) await page.reload();
+    if (developer) {
       await page.getByRole("button", { name: "Developer sign in", exact: true }).click();
       await expect(page.getByText("Use your developer passcode with the backend running locally on this computer.")).toBeVisible();
       const input = page.getByRole("textbox", { name: "Developer passcode", exact: true });
       for (const failure of [401, 429]) {
         status = failure;
-        await input.fill(passcode);
+        await input.fill(developerPasscode);
         await page.getByRole("button", { name: "Continue", exact: true }).click();
         await expect(page.getByRole("alert")).toHaveText(failure === 429 ? "Too many attempts. Wait a minute, then try again." : "Could not sign in. Check your developer passcode and local backend.");
         await expect(input).toHaveValue("");
       }
       status = 200;
-      await input.fill(passcode);
+      await input.fill(developerPasscode);
     } else {
       await expect(page.getByRole("textbox", { name: "Private access code" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Developer sign in", exact: true })).toHaveCount(0);
@@ -127,20 +135,20 @@ async function check(browser, local) {
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByText("What’s on your mind?")).toBeVisible();
     const stored = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
-    assert(!stored.includes(passcode) && !stored.includes(token) && !stored.includes(deviceToken));
+    assert(!stored.includes(passcode) && !stored.includes(developerPasscode) && !stored.includes(token) && !stored.includes(deviceToken));
     await openDiagnostics(page);
     await page.getByRole("button", { name: "Copy / share report", exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.__authReport)).toBeTruthy();
     const report = await page.evaluate(() => window.__authReport);
-    for (const secret of [passcode, token, deviceToken, sentinel]) assert(!report.includes(secret), "Credential entered diagnostic export");
+    for (const secret of [passcode, developerPasscode, token, deviceToken, sentinel]) assert(!report.includes(secret), "Credential entered diagnostic export");
     await page.getByRole("button", { name: "Close Diagnostics", exact: true }).click();
     await openConversationActions(page);
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
     await expect(page.getByRole("textbox", { name: "Private access code", exact: true })).toBeVisible();
     await expect(page.getByText("What’s on your mind?")).not.toBeVisible();
-    if (!local) assert.equal(privateRequests, 3);
+    if (!developer) assert.equal(privateRequests, 3);
     assert.deepEqual(errors, []);
-    console.log(`PASS ${local ? "local developer sign in, failures and throttling UX" : "permanent private login, failures, throttling and enrollment recovery"}; browser credentials stay in memory, diagnostic export and bundle contain no secrets.`);
+    console.log(`PASS ${developer ? "fixed local developer sign in, failures and throttling UX" : development ? "hosted development build: developer login hidden; permanent auth preserved" : "release loopback build: developer login hidden; permanent auth preserved"}; browser credentials stay in memory, diagnostic export and bundle contain no secrets.`);
   } finally {
     await page.close();
     await new Promise((resolve) => serving.server.close(resolve));
@@ -149,6 +157,6 @@ async function check(browser, local) {
 
 (async () => {
   const browser = await chromium.launch({ channel: "chrome", headless: true });
-  try { await check(browser, true); await check(browser, false); }
+  try { await check(browser, true, true); await check(browser, false, true); await check(browser, true, false); }
   finally { await browser.close(); }
 })().catch((error) => { console.error(error.message); process.exitCode = 1; });

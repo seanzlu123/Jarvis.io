@@ -72,8 +72,8 @@ async function clearSession() {
   }
   return true;
 }
-function localDeveloperBackend() {
-  if (Platform.OS !== "web") return false;
+export function localDeveloperBackend() {
+  if (typeof __DEV__ === "undefined" || !__DEV__ || Platform.OS !== "web") return false;
   try {
     const url = new URL(API_BASE_URL);
     return ["http:", "https:"].includes(url.protocol) &&

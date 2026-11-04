@@ -24,6 +24,20 @@ SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**17, 8, 1
 MAX_PASSCODE_BYTES = 1024
 ATTEMPTS, WINDOW_SECONDS = 5, 60
 LOCAL_ORIGINS = ("http://localhost:8081", "http://127.0.0.1:8081")
+# This convenience credential belongs only to the explicitly enabled local
+# launcher. Never import it into frontend code or permanent authentication.
+LOCAL_DEVELOPMENT_PASSCODE = "Debate123812"
+DEPLOYED_ENVIRONMENT_VARIABLES = (
+    "RENDER", "RENDER_SERVICE_ID", "RENDER_INSTANCE_ID", "RENDER_EXTERNAL_HOSTNAME",
+    "AWS_EXECUTION_ENV", "ECS_CONTAINER_METADATA_URI", "ECS_CONTAINER_METADATA_URI_V4",
+    "KUBERNETES_SERVICE_HOST",
+)
+
+
+def local_developer_login_enabled() -> bool:
+    return os.getenv("JARVIS_LOCAL_DEVELOPER_LOGIN") == "true" and not any(
+        os.getenv(name) for name in DEPLOYED_ENVIRONMENT_VARIABLES
+    )
 
 
 class PrivateConfigurationError(ValueError):
@@ -186,6 +200,21 @@ def load_config() -> dict:
     return parse_config(read_private(directory / CONFIG_NAME))
 
 
+def fixed_code_configuration(existing_signing_key: str) -> dict:
+    """In-memory verifier only; never generate, rotate or persist a signing key."""
+    if not local_developer_login_enabled():
+        raise PrivateConfigurationError("Enable JARVIS_LOCAL_DEVELOPER_LOGIN=true for local sign in.")
+    if not 32 <= len(existing_signing_key.encode()) <= 1024:
+        raise PrivateConfigurationError("An existing local signing key or private developer setup is required.")
+    salt = secrets.token_bytes(16)
+    return {
+        "version": 1, "kdf": "scrypt-131072-8-1", "salt": salt.hex(),
+        "digest": derive(LOCAL_DEVELOPMENT_PASSCODE, salt).hex(),
+        "principal": "local-developer-" + secrets.token_hex(16),
+        "signing_key": existing_signing_key,
+    }
+
+
 def loopback(address: str) -> bool:
     try:
         return ipaddress.ip_address(address).is_loopback
@@ -201,6 +230,8 @@ class DeveloperAccess:
         self.lock = Lock()
 
     def require_local(self, scope):
+        if not local_developer_login_enabled():
+            raise HTTPException(404, "Developer sign in is unavailable.")
         # The live socket is the evidence of binding, not a Host/Origin header
         # or the ASGI server tuple (which alone is not a listener attestation).
         try:
@@ -208,14 +239,14 @@ class DeveloperAccess:
         except OSError:
             raise HTTPException(404, "Developer sign in is unavailable.") from None
         client, server = scope.get("client"), scope.get("server")
-        if not loopback(bound[0]) or not client or not loopback(client[0]) or not server or tuple(server) != tuple(bound):
+        if not loopback(bound[0]) or not client or not loopback(client[0]) or not server or tuple(server) != tuple(bound[:2]):
             raise HTTPException(403, "Developer sign in requires a direct local connection.")
         headers = dict(scope["headers"])
         if any(name == b"forwarded" or name == b"via" or name.startswith(b"x-forwarded-") or name == b"x-real-ip" for name in headers):
             raise HTTPException(403, "Developer sign in does not support proxies.")
         # Additional DNS-rebinding/browser defenses. These never prove locality.
         host = headers.get(b"host", b"").decode("latin-1")
-        if host not in {f"127.0.0.1:{bound[1]}", f"localhost:{bound[1]}"}:
+        if host not in {f"127.0.0.1:{bound[1]}", f"localhost:{bound[1]}", f"[::1]:{bound[1]}"}:
             raise HTTPException(403, "Developer sign in requires the local backend address.")
         origin = headers.get(b"origin", b"").decode("latin-1")
         if origin and origin not in LOCAL_ORIGINS:
@@ -231,15 +262,19 @@ class DeveloperAccess:
             self.attempts.append(now)
 
     def login(self, passcode: str) -> dict:
+        if not local_developer_login_enabled():
+            raise HTTPException(404, "Developer sign in is unavailable.")
         encoded = passcode.encode("utf-8")
         if len(encoded) > MAX_PASSCODE_BYTES:
             raise HTTPException(401, "Developer passcode could not be used.")
-        try:
-            candidate = derive(passcode, bytes.fromhex(self.configuration["salt"]))
-        except PrivateConfigurationError:
-            raise HTTPException(503, "Developer sign in is temporarily unavailable.") from None
-        if not hmac.compare_digest(candidate, bytes.fromhex(self.configuration["digest"])):
-            raise HTTPException(401, "Developer passcode could not be used.")
+        if not hmac.compare_digest(encoded, LOCAL_DEVELOPMENT_PASSCODE.encode("utf-8")):
+            # Preserve the existing private setup's chosen passphrase as well.
+            try:
+                candidate = derive(passcode, bytes.fromhex(self.configuration["salt"]))
+            except PrivateConfigurationError:
+                raise HTTPException(503, "Developer sign in is temporarily unavailable.") from None
+            if not hmac.compare_digest(candidate, bytes.fromhex(self.configuration["digest"])):
+                raise HTTPException(401, "Developer passcode could not be used.")
         principal = self.configuration["principal"]
         return {"access_token": issue_token(principal), "expires_in_seconds": ACCESS_SECONDS, "principal": principal}
 

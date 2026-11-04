@@ -12,7 +12,7 @@ import {
   ScrollView,
   Share,
 } from "react-native";
-import { privateAccess, supportsDeveloperLogin } from "./privateAccess";
+import { localDeveloperBackend, privateAccess, supportsDeveloperLogin } from "./privateAccess";
 import { DIAGNOSTICS_ENABLED } from "./voiceV2/foundationConfig";
 import { useFoundationSession } from "./voiceV2/useFoundationSession";
 import { DiagnosticsPanel } from "./voiceV2/DiagnosticsPanel";
@@ -120,13 +120,20 @@ export function PrivateAccessGate({
   const [restoring, setRestoring] = useState(Platform.OS !== "web" && !privateAccess.ready());
   useEffect(() => {
     let active = true;
-    void supportsDeveloperLogin().then((available) => {
-      if (active) {
-        setDeveloperAvailable(available);
-        if (!available) setDeveloperMode(false);
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    async function discover() {
+      const available = await supportsDeveloperLogin();
+      if (!active) return;
+      setDeveloperAvailable(available);
+      if (!available) setDeveloperMode(false);
+      // Metro can be ready before the backend. Recover without a page reload,
+      // and never poll hosted, native or release configurations.
+      if (!available && !ready && localDeveloperBackend()) {
+        retry = setTimeout(() => void discover(), 3000);
       }
-    });
-    return () => { active = false; };
+    }
+    void discover();
+    return () => { active = false; clearTimeout(retry); };
   }, [ready]);
   useEffect(() => {
     const unsubscribe = privateAccess.subscribe(() => {

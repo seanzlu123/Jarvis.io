@@ -143,7 +143,7 @@ export function VoiceV2App({ memoryEvents = [] }: { memoryEvents?: MemoryLearned
           composer={<ConversationComposer value={composer} onChange={setComposer} onSend={send}
             onVoice={() => { if (preference.ready && !blocked) void navigation.enterVoice(); }}
             onAdd={() => setActions(true)} onStop={voice.interrupt} busy={busy} disabled={!preference.ready || blocked}
-            contextLabel="Personal context is on" />}>
+            contextLabel="Conversation context is on" />}>
           {voice.toolStatus ? <Text accessibilityLiveRegion="polite" style={styles.note}>{voice.toolStatus}</Text> : null}
           {location}
           {voice.error ? <View style={styles.errorBox}><Text accessibilityRole="alert" style={styles.error}>{voiceErrorCopy(voice.error)}</Text>
@@ -157,6 +157,7 @@ export function VoiceV2App({ memoryEvents = [] }: { memoryEvents?: MemoryLearned
           onAdd={draft => updateBrain(() => brain.add(draft))} onEdit={(id, draft) => updateBrain(() => brain.edit(id, draft))}
           onDelete={id => updateBrain(() => brain.remove(id))} onPin={(id, pinned) => updateBrain(() => brain.pin(id, pinned))} /> : null}
         {state.surface === "voice" ? <VoiceScreen phase={voice.phase} wanted={voice.wanted} persona={getVoicePersona(preference.activeId)}
+          unavailable={voice.error === "native_capture_required"}
           reducedMotion={reducedMotion} transcript={voice.partial || (voice.turns.at(-1)?.input === "voice" ? voice.turns.at(-1)?.user ?? "" : "")}
           error={voice.error ? voiceErrorCopy(voice.error) : undefined} onEnd={() => void navigation.open("conversation")} onRetry={() => void voice.start()}>
           {location}

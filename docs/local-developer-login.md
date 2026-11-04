@@ -1,9 +1,55 @@
 # Reusable local developer login
 
-Jarvis can exchange a reusable developer passphrase for its ordinary 30-minute
-access token. Choose **Developer sign in**, enter your passphrase, and continue
-to the existing Jarvis home. Re-enter the same passphrase after expiry or a
-browser reload. Enrollment remains available under **Private access**.
+Jarvis can exchange the requested fixed local developer code, or an existing
+private setup's passphrase, for its ordinary 30-minute access token. The code is
+defined only in `backend/developer_auth.py`; it is not embedded in Expo, printed
+in logs, or copied into this documentation. Choose **Developer sign in**, type
+the code, and continue to Jarvis. Browser credentials remain memory-only.
+
+## Quick Windows UI development
+
+Use the verified launcher instead of plain `uvicorn main:app`. The latter
+deliberately cannot enable developer login, even with the local flag. The
+launcher owns and verifies the actual loopback socket and disables proxy trust.
+
+**Terminal 1 — backend:**
+
+```powershell
+cd "C:\Users\seanl\OneDrive\Documents\VS Code\Jarvis.io\backend"
+$env:JARVIS_LOCAL_DEVELOPER_LOGIN="true"
+uv run python scripts/local_dev.py serve
+```
+
+**Terminal 2 — Expo Web:**
+
+```powershell
+cd "C:\Users\seanl\OneDrive\Documents\VS Code\Jarvis.io"
+$env:EXPO_PUBLIC_API_BASE_URL="http://127.0.0.1:8000"
+$env:EXPO_PUBLIC_VOICE_ENGINE="v2"
+$env:EXPO_PUBLIC_DIAGNOSTICS="true"
+$env:EXPO_PUBLIC_EXPERIMENTAL_PCM_OUTPUT="false"
+npx.cmd expo start --web --localhost --port 8081 --clear
+```
+
+Open `http://localhost:8081`, choose **Developer sign in**, and enter the fixed
+developer code supplied for this task. This uses `/auth/developer`, not permanent
+private login. Stop both processes with Ctrl+C. Do not set this backend flag in
+Render or put a passcode in any `EXPO_PUBLIC_*` value.
+
+If Expo opens before the backend is ready, the local development login screen
+rechecks capability availability every three seconds after a failed check. The
+developer option appears when the verified launcher becomes available, without
+reloading the page. These checks send no credentials and do not run against
+hosted backends, native clients, or release builds. Select **Developer sign in**
+before entering the local code; the permanent private-code field uses a separate
+authentication endpoint.
+
+The existing private developer setup already supplies this checkout's local
+signing key; no passphrase reset, key rotation, or new credential file is needed.
+If private developer setup is absent but the backend already has its normal
+signing key configured, the launcher builds only an in-memory developer verifier
+using that same key. It never generates a replacement signing key. Missing,
+conflicting, unsafe, or corrupt key/configuration state fails closed.
 
 ## Authentication boundary
 
@@ -22,9 +68,10 @@ without changing its single-use contract, so a small additional exchange is
 necessary.
 
 The normal `uvicorn main:app` and Docker entrypoint never enable developer login,
-regardless of environment variables. Only `scripts/local_dev.py serve` attaches
+regardless of environment variables. Only `scripts/local_dev.py serve`, with
+`JARVIS_LOCAL_DEVELOPER_LOGIN=true`, attaches
 the developer verifier after binding a live socket to **127.0.0.1**. It supports
-native macOS and Windows, refuses recognized container/cloud environments, uses
+native macOS and Windows, refuses recognized Render/container/cloud environments, uses
 one process, disables proxy-header trust and access logs, and accepts no host,
 worker, reload, or proxy options. Every developer request checks the live
 listener, the ASGI server address, and the actual peer address. Public peers,
@@ -32,14 +79,19 @@ missing/mismatched socket identity, wildcard listeners, proxy headers, unexpecte
 Host values, and nonlocal browser origins fail closed. Headers never prove that
 a connection is local.
 
-`GET /auth/capabilities` returns only an uncached support boolean. The browser
-checks it only for an explicit loopback API URL; public/LAN backends and native
-clients never offer developer login. Redirects are rejected for discovery and
+`GET /auth/capabilities` returns only an uncached support boolean. Only development
+web builds check it, and only for an explicit loopback API URL. Release builds,
+public/LAN backends and native clients never offer or submit developer login.
+The backend independently checks the flag and deployed-environment markers on
+every developer request, in addition to its listener/peer/Host/origin checks.
+Redirects are rejected for discovery and
 credential exchanges. Discovery failure leaves private enrollment available.
 
-Passphrases are hashed with a fresh 16-byte cryptographic salt using Python's
+Existing custom passphrases are hashed with a fresh 16-byte cryptographic salt using Python's
 standard-library scrypt (`N=131072`, `r=8`, `p=1`, 32-byte result), then compared
-with `hmac.compare_digest`. All developer attempts, including malformed and
+with `hmac.compare_digest`. The intentionally fixed backend-only local code is
+also compared with `hmac.compare_digest`, and only after local-mode admission.
+All developer attempts, including malformed and
 successful ones, share a thread-safe five-attempt/60-second bucket, preventing
 per-address limit evasion. Existing body bounds and concurrency controls remain
 active. Validation errors omit submitted input; passphrases, hashes, tokens, and
@@ -180,6 +232,7 @@ After setup, the same commands work every day. No enrollment generation is neede
 
 ```zsh
 cd ~/Documents/VSCode/Jarvis.io/backend
+export JARVIS_LOCAL_DEVELOPER_LOGIN=true
 uv run python scripts/local_dev.py serve
 ```
 
@@ -194,6 +247,7 @@ EXPO_PUBLIC_API_BASE_URL=http://127.0.0.1:8000 EXPO_PUBLIC_VOICE_ENGINE=v2 EXPO_
 
 ```powershell
 Set-Location 'C:\Users\seanl\OneDrive\Documents\VS Code\Jarvis.io\backend'
+$env:JARVIS_LOCAL_DEVELOPER_LOGIN = 'true'
 uv run python scripts/local_dev.py serve
 ```
 
@@ -203,6 +257,7 @@ uv run python scripts/local_dev.py serve
 Set-Location 'C:\Users\seanl\OneDrive\Documents\VS Code\Jarvis.io'
 $env:EXPO_PUBLIC_API_BASE_URL = 'http://127.0.0.1:8000'
 $env:EXPO_PUBLIC_VOICE_ENGINE = 'v2'
+$env:EXPO_PUBLIC_DIAGNOSTICS = 'true'
 $env:EXPO_PUBLIC_EXPERIMENTAL_PCM_OUTPUT = 'false'
 npm.cmd run web -- --localhost --port 8081 --clear
 ```
@@ -233,9 +288,17 @@ enrollment for those environments.
 
 From the root, run `npm test`, `npx tsc --noEmit`, and
 `node scripts/check-developer-login-web.cjs`. From `backend`, run
-`uv run python -m pytest -q`. The browser check makes separate clean local/public
-Expo exports under ignored `dist/`, mocks auth only, checks login/errors/enrollment,
-and asserts backend-only synthetic secret values never appear in JS bundles.
+`uv run python -m pytest -q`. The browser check makes development-local,
+development-hosted, and release-local Expo exports under ignored `dist/`, mocks
+auth only, checks login/errors/enrollment, and asserts the backend-only fixed
+code and synthetic secret values never appear in JS bundles or diagnostics.
+For a live startup-order regression, leave Metro running with the local frontend
+configuration above, stop the backend so port 8000 is free, and run
+`node scripts/check-local-developer-login-live.cjs`. It opens the actual UI before
+starting the actual verified launcher, checks health/capabilities/CORS and the
+developer payload, then proves sign-in and backend acceptance of the browser's
+access credential without a page reload or mocked authentication. It stops only
+its own backend process and never calls provider endpoints or prints credentials.
 Backend tests include real Uvicorn socket login, forged/public peers, default
 deployment disablement, throttling, expiry, existing authorization, principal
 ownership, enrollment replay, configuration errors, permissions, and key reuse.
@@ -243,9 +306,11 @@ ownership, enrollment replay, configuration errors, permissions, and key reuse.
 Rate limits/replay/work counters remain process-local and reset on restart.
 Local login's launcher fixes one worker. A copied JWT remains usable until expiry;
 logout does not revoke it server-side. Windows ACL commands have automated
-contract/error tests but require a native Windows run to verify OS behavior.
-No live GPT request was made during implementation because this Mac had no
-provider configuration. Verify one after adding your own credentials.
+contract/error tests and native Windows checks. A full-suite baseline on this
+Windows checkout already has seven ACL/POSIX-platform fixture failures; the
+fixed-code work preserves those tests and reports them separately from its
+focused login/isolation checks. No paid model or speech request is part of
+developer authentication or these checks.
 
 A loopback listener cannot distinguish a direct local program from a deliberately
 configured TCP tunnel or a local proxy that strips every identifying header.

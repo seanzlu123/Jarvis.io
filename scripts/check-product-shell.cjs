@@ -58,9 +58,22 @@ const root = path.resolve(__dirname, "..");
       await page.screenshot({ path: path.join(screenshots, `${name}.png`), animations: "disabled" });
     }
     await expect(page.getByText("Learned: prefers low-complexity interfaces", { exact: true })).toBeVisible();
+    const chips = await page.getByRole("button", { name: "Open Personal Brain", exact: true }).evaluate(button => {
+      const visual = button.firstElementChild.getBoundingClientRect();
+      const sibling = button.previousElementSibling.getBoundingClientRect();
+      return { visual: visual.height, sibling: sibling.height, target: button.getBoundingClientRect().height };
+    });
+    assert(Math.abs(chips.visual - chips.sibling) < 1 && chips.target >= 44, "Context pills must align visually while preserving the Brain touch target");
     await shot("01-conversation-fixture");
     await page.evaluate(() => window.__productFixture.learned(false));
     await expect(page.getByText("Learned: prefers low-complexity interfaces", { exact: true })).toHaveCount(0);
+    const composer = page.getByRole("textbox", { name: "Message Jarvis" });
+    await composer.fill("One\nTwo\nThree\nFour\nFive\nSix");
+    await expect.poll(async () => (await composer.boundingBox()).height).toBeGreaterThan(100);
+    assert((await composer.boundingBox()).height <= 132, "Composer must stop growing before covering the conversation");
+    await composer.fill("Short again");
+    await expect.poll(async () => (await composer.boundingBox()).height).toBeLessThan(60);
+    await composer.fill("");
     await page.getByRole("textbox", { name: "Message Jarvis" }).fill("A typed message");
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(page.getByText("Fixture reply.")).toBeVisible();
@@ -69,6 +82,11 @@ const root = path.resolve(__dirname, "..");
     await expect(page.getByText("TODAY", { exact: true })).toBeVisible();
     await expect(page.getByText("YESTERDAY", { exact: true })).toBeVisible();
     await shot("02-chats-fixture");
+    const brainGap = await page.getByRole("button", { name: "Open Personal Brain", exact: true }).evaluate(button => {
+      const previous = button.previousElementSibling.getBoundingClientRect();
+      return button.getBoundingClientRect().top - previous.bottom;
+    });
+    assert(brainGap >= 15 && brainGap <= 17, "Brain entry should follow the conversation groups without a flexible spacer");
     await page.getByRole("textbox", { name: "Search conversations" }).fill("AI infrastructure");
     await expect(page.getByRole("button", { name: "Open conversation: Job search", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Open conversation: CMPSC 464", exact: true })).toHaveCount(0);
@@ -108,7 +126,11 @@ const root = path.resolve(__dirname, "..");
     await page.getByRole("button", { name: "Close Memory details", exact: true }).click();
     for (const status of ["loading", "empty", "unavailable"]) {
       await resource(status); await expect(page.getByText(status === "loading" ? "Loading your Brain…" : status === "empty" ? "Your Brain is ready for its first memory." : "Your Brain is not available yet.", { exact: true })).toBeVisible();
+      const ask = page.getByRole("button", { name: "What do you know about me?", exact: true });
+      if (status === "empty") await expect(ask).toBeEnabled();
+      else await expect(ask).toBeDisabled();
     }
+    await resource("ready");
     await page.getByRole("button", { name: "What do you know about me?", exact: true }).click();
     await expect(page.getByText("Brain summary", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Close Brain summary", exact: true }).click();

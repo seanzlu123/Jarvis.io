@@ -79,7 +79,8 @@ export function BrainScreen({ memories, onClose, ...actions }: BrainActions & { 
     <ScrollView style={ui.fill} contentContainerStyle={styles.content}>
       <Text accessibilityRole="header" style={styles.heading}>What Jarvis knows about you</Text>
       <Text style={styles.metadata}>{memories.status === "ready" ? `${items.length} memories · ${explicit} explicit · ${items.length - explicit} inferred` : "Shared across your conversations"}</Text>
-      <Pressable accessibilityRole="button" onPress={() => setSummary(true)} style={styles.ask}>
+      <Pressable accessibilityRole="button" disabled={!editable} onPress={() => setSummary(true)}
+        style={({ pressed }) => [styles.ask, (pressed || !editable) && ui.dim]}>
         <ProductIcon name="askBrain" /><Text style={styles.askText}>What do you know about me?</Text>
       </Pressable>
       {memories.status !== "ready" ? <ResourceNotice status={memories.status} subject="brain" /> : !items.length ? <ResourceNotice status="empty" subject="brain" />

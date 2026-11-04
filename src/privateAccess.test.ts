@@ -21,6 +21,7 @@ vi.mock("expo-secure-store", () => ({
 vi.mock("./apiConfig", () => ({ get API_BASE_URL() { return native.api; } }));
 beforeEach(() => {
   vi.resetModules();
+  vi.stubGlobal("__DEV__", true);
   native.os = "ios";
   native.api = "https://fixture.invalid";
   native.get.mockReset();
@@ -35,6 +36,7 @@ describe("local developer sign in", () => {
   });
 
   it.each([
+    "https://jarvis-backend-cmyi.onrender.com",
     "https://ja-dff288fe08874c83bdcb2697e3694404.ecs.us-east-1.on.aws",
     "https://public.example", "http://192.168.1.10:8000",
     "http://127.0.0.1.public.example:8000", "https://user:private@127.0.0.1:8000",
@@ -46,6 +48,23 @@ describe("local developer sign in", () => {
     expect(await supportsDeveloperLogin()).toBe(false);
     await expect(privateAccess.developerSignIn("synthetic passphrase")).rejects.toThrow("developer_login_unavailable");
     expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([false, undefined])("blocks developer login in release/unknown builds (%s) even for loopback", async (development) => {
+    vi.stubGlobal("__DEV__", development);
+    const request = vi.fn().mockResolvedValue(Response.json({ developer_login: true }));
+    vi.stubGlobal("fetch", request);
+    const { privateAccess, supportsDeveloperLogin } = await import("./privateAccess");
+    expect(await supportsDeveloperLogin()).toBe(false);
+    await expect(privateAccess.developerSignIn("synthetic passphrase")).rejects.toThrow("developer_login_unavailable");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each(["http://localhost:8000", "http://[::1]:8000"])("discovers explicitly enabled local development at %s", async (api) => {
+    native.api = api;
+    const request = vi.fn().mockResolvedValue(Response.json({ developer_login: true }));
+    vi.stubGlobal("fetch", request);
+    expect(await (await import("./privateAccess")).supportsDeveloperLogin()).toBe(true);
   });
 
   it.each(["ios", "android"])("does not expose local login on a physical %s client", async (os) => {

@@ -37,7 +37,6 @@ export function ChatsScreen({ conversations, activeId, brainLabel, sessionOnly =
             selected={conversation.id === activeId} onPress={() => onSelect(conversation.id)} />)}
         </View>)}
       {sessionOnly ? <Text style={styles.sessionNote}>Only this session’s conversation is available. Starting a new one clears it.</Text> : null}
-      <View style={ui.fill} />
       <Pressable accessibilityRole="button" accessibilityLabel="Open Personal Brain" onPress={onBrain}
         style={({ pressed }) => [styles.brainEntry, pressed && ui.dim]}>
         <View style={styles.brainIcon}><ProductIcon name="brain" /></View>

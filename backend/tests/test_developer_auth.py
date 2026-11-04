@@ -18,6 +18,11 @@ from scripts import local_dev
 PASSPHRASE = "synthetic test passphrase only"
 
 
+@pytest.fixture(autouse=True)
+def explicit_local_developer_mode(monkeypatch):
+    monkeypatch.setenv("JARVIS_LOCAL_DEVELOPER_LOGIN", "true")
+
+
 @pytest.fixture(scope="module")
 def configuration():
     salt = bytes(range(16))
@@ -384,6 +389,9 @@ def test_real_launcher_socket_login_and_proxy_rejection(monkeypatch, configurati
             login = client.post("/auth/developer", json={"passcode": PASSPHRASE})
             assert login.status_code == 200
             assert auth.verify(login.json()["access_token"])["sub"] == configuration["principal"]
+            fixed = client.post("/auth/developer", json={"passcode": dev.LOCAL_DEVELOPMENT_PASSCODE})
+            assert fixed.status_code == 200
+            assert auth.verify(fixed.json()["access_token"])["sub"] == configuration["principal"]
             assert client.post("/auth/developer", json={"passcode": PASSPHRASE}, headers={"Forwarded": "for=127.0.0.1"}).status_code == 403
             assert client.post("/chat", json={"message": "hello"}).status_code == 401
     finally:
