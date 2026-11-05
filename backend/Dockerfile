@@ -9,6 +9,7 @@ COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY backend/ ./
+RUN chmod 0755 /app/scripts/render_predeploy.sh
 COPY shared/voice-personas.json /shared/voice-personas.json
 
 EXPOSE 8000
