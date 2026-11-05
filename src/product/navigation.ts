@@ -46,6 +46,12 @@ export class ProductNavigation {
     await this.session.start();
   }
   async activate(conversation: ConversationSummary) {
+    return this.transition(conversation);
+  }
+  async resolve(load: (signal: AbortSignal) => Promise<ConversationSummary>) {
+    return this.transition(load);
+  }
+  private async transition(load: ConversationSummary | ((signal: AbortSignal) => Promise<ConversationSummary>)) {
     const operation = ++this.operation;
     this.activation?.abort();
     const activation = new AbortController();
@@ -53,6 +59,8 @@ export class ProductNavigation {
     this.publish({ switching: true, identity: { ...this.state.identity, revision: this.state.identity.revision + 1 } });
     try {
       await this.session.stop();
+      if (activation.signal.aborted) return;
+      const conversation = typeof load === "function" ? await load(activation.signal) : load;
       if (activation.signal.aborted) return;
       await this.session.activate(conversation, activation.signal);
       if (activation.signal.aborted) return;

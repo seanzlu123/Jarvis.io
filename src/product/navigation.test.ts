@@ -13,6 +13,17 @@ function deferred() {
   return { promise, resolve };
 }
 describe("product navigation and conversation boundary", () => {
+  it("stops voice and masks old history before creating/fetching a chat", async () => {
+    const order: string[] = [];
+    const { navigation } = setup({ stop: async () => { order.push("stop"); } });
+    const ticket = navigation.snapshot().identity;
+    await navigation.resolve(async signal => {
+      expect(signal.aborted).toBe(false); expect(navigation.snapshot().switching).toBe(true);
+      expect(navigation.isCurrent(ticket)).toBe(false); order.push("fetch"); return conversation("b");
+    });
+    expect(order).toEqual(["stop", "fetch"]);
+    expect(navigation.snapshot().identity.conversationId).toBe("b");
+  });
   it("defaults to Conversation", () => { expect(setup().navigation.snapshot().surface).toBe("conversation"); });
   it("opens Chats and returns without resetting the session", async () => {
     const { navigation, port } = setup();

@@ -14,6 +14,7 @@ export type DialogueTurn = {
 };
 export class AssistantConversation {
   private turns: DialogueTurn[] = [];
+  private restored = false;
   snapshot() {
     return this.turns.map((t) => ({ ...t }));
   }
@@ -43,9 +44,9 @@ export class AssistantConversation {
   }
   private trim() {
     while (
-      this.turns.length > 6 ||
+      this.turns.length > (this.restored ? 500 : 6) || (!this.restored &&
       this.turns.reduce((n, t) => n + t.user.length + t.assistant.length, 0) >
-        12000
+        12000)
     )
       this.turns.shift();
   }
@@ -67,5 +68,10 @@ export class AssistantConversation {
   }
   clear() {
     this.turns = [];
+    this.restored = false;
+  }
+  restore(turns: DialogueTurn[]) {
+    this.restored = true;
+    this.turns = turns.slice(-500).map(turn => ({ ...turn }));
   }
 }

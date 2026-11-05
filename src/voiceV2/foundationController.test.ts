@@ -545,6 +545,54 @@ describe("foundation session integration with external resources replaced", () =
     await h.controller.stop();
   });
 });
+describe("persistent conversation identity", () => {
+  const chatA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const chatB = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  it("hydrates server history and passes independent conversation/turn keys", async () => {
+    const h = harness();
+    h.controller.newConversation([{ id: 8, user: "Persisted question", assistant: "Persisted answer", input: "text", delivery: "delivered" }], chatA);
+    await h.controller.sendText("New question", "nova");
+    const call = h.request.mock.calls.at(-1)!;
+    expect(call[2]).toEqual([{ role: "user", content: "Persisted question" }, { role: "assistant", content: "Persisted answer" }]);
+    expect(call[6]).toMatchObject({ conversation_id: chatA, turn_key: expect.any(String) });
+    expect(call[6].turn_key).not.toContain(chatA);
+    expect(h.controller.snapshot().turns.at(-1)!.id).toBeGreaterThan(8);
+    await h.controller.stop();
+  });
+  it("reuses a logical turn key when retrying a failed typed reply", async () => {
+    const h = harness(); h.controller.newConversation([], chatA);
+    await h.controller.sendText("Retry a persistent question", "nova");
+    const first = h.request.mock.calls.at(-1)![6];
+    h.emit({ type: "error", code: "turn_failed", message: "Try again" });
+    await h.controller.retryText("nova");
+    expect(h.request.mock.calls.at(-1)![6]).toEqual(first);
+    await h.controller.stop();
+  });
+  it("accepts only the current chat and turn's committed personal results", async () => {
+    const h = harness(); h.controller.newConversation([], chatA);
+    await h.controller.sendText("Remember that I graduate Spring 2027", "nova");
+    const metadata = h.request.mock.calls.at(-1)![6];
+    const event = { type: "personal.result", ...metadata, record_id: chatB, text: "Graduates Spring 2027", action: "remember_memory" };
+    h.emit({ ...event, conversation_id: chatB });
+    h.emit({ ...event, turn_key: "wrong-key" });
+    expect(h.controller.snapshot().personalResults).toEqual([]);
+    h.emit(event); h.emit(event);
+    expect(h.controller.snapshot().personalResults).toHaveLength(1);
+    const old = h.controller.snapshot().identity;
+    await h.controller.stop(); h.controller.newConversation([], chatB);
+    await h.controller.sendText("Chat B question", "nova");
+    h.emit(event, old);
+    expect(h.controller.snapshot().personalResults).toEqual([]);
+    expect(h.controller.snapshot().turns.map(turn => turn.user)).toEqual(["Chat B question"]);
+    await h.controller.stop();
+  });
+  it("clears persistence identity for an old/session-only client", async () => {
+    const h = harness(); h.controller.newConversation([], chatA); h.controller.newConversation();
+    await h.controller.sendText("Legacy question", "nova");
+    expect(h.request.mock.calls.at(-1)!).toHaveLength(6);
+    await h.controller.stop();
+  });
+});
 describe("native clock/sample invariants", () => {
   it("converts a non-unit host timebase rather than applying a phone multiplier", () => {
     expect(hostTicksToSeconds(24_000_000, 125, 3)).toBe(1);

@@ -52,8 +52,8 @@ export function MemoryLearnedNotice({ text, onPress }: { text: string; onPress?:
     onPress={onPress} style={ui.noticeAction}><View style={ui.notice}>{content}</View></Pressable>
     : <View style={ui.notice}>{content}</View>;
 }
-export function QuietButton({ label, onPress, disabled = false }: { label: string; onPress: () => void; disabled?: boolean }) {
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress}
+export function QuietButton({ label, accessibilityLabel, onPress, disabled = false }: { label: string; accessibilityLabel?: string; onPress: () => void; disabled?: boolean }) {
+  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} disabled={disabled} onPress={onPress}
     style={({ pressed }) => [ui.quietButton, (pressed || disabled) && ui.dim]}><Text style={ui.buttonText}>{label}</Text></Pressable>;
 }
 export function ResourceNotice({ status, subject }: { status: "loading" | "empty" | "unavailable"; subject: "chats" | "brain" }) {

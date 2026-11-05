@@ -6,6 +6,7 @@ import type { ConversationMessage } from "../conversationMemory";
 import type { VoicePersonaId } from "../voicePersonas";
 import { toolNames, validToolDisplay, type ToolName, type ToolDisplay } from "../tools/types";
 import type { LocationReply } from "../tools/location";
+import type { PersonalResult } from "../product/types";
 
 export type FoundationEvent = TurnIdentity &
   (
@@ -15,6 +16,7 @@ export type FoundationEvent = TurnIdentity &
     | { type: "context.closed"; request_id: string; duration_ms: number }
     | { type: "tool.status"; name: ToolName; phase: "started" | "completed" | "failed"; duration_ms: number }
     | { type: "tool.result"; name: ToolName; result: ToolDisplay }
+    | ({ type: "personal.result" } & PersonalResult)
     | { type: "done"; audio_count: number }
     | {
         type: "progress";
@@ -64,6 +66,11 @@ export function validateFoundationEvent(
   )
     return false;
   switch (e.type) {
+    case "personal.result": return typeof e.conversation_id === "string" && /^[0-9a-f-]{36}$/i.test(e.conversation_id)
+      && typeof e.turn_key === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(e.turn_key)
+      && typeof e.record_id === "string" && /^[0-9a-f-]{36}$/i.test(e.record_id)
+      && ["remember_memory", "update_memory", "remove_memory", "create_task", "update_task", "complete_task"].includes(e.action as string)
+      && typeof e.text === "string" && e.text.length > 0 && e.text.length <= 240;
     case "context.request": return typeof e.request_id === "string" && /^[a-f0-9]{32}$/.test(e.request_id) && e.capability === "location";
     case "context.closed": return typeof e.request_id === "string" && /^[a-f0-9]{32}$/.test(e.request_id) && typeof e.duration_ms === "number" && Number.isFinite(e.duration_ms) && e.duration_ms >= 0 && e.duration_ms <= 90000;
     case "tool.status": return toolNames.includes(e.name as ToolName) && ["started", "completed", "failed"].includes(e.phase as string) && typeof e.duration_ms === "number" && Number.isFinite(e.duration_ms) && e.duration_ms >= 0 && e.duration_ms <= 90000;
@@ -249,6 +256,7 @@ export class FoundationBackendClient {
     mode: "voice" | "text",
     speak: boolean,
     response?: string,
+    persistence?: { conversation_id: string; turn_key: string },
   ) {
     this.send({
       type: response === undefined ? "user_turn" : "audio_retry",
@@ -258,6 +266,7 @@ export class FoundationBackendClient {
       mode,
       speak,
       ...(response === undefined ? {} : { response }),
+      ...persistence,
     });
   }
   cancel(generation: number) {

@@ -1,4 +1,4 @@
-"""Small read-only registry; all work belongs to an authenticated turn."""
+"""Read-only external tools and scoped personal actions owned by a verified turn."""
 import asyncio
 import json
 import os
@@ -63,6 +63,8 @@ DEFINITIONS = {
         "compute_routes", "Estimate walking or driving time from an explicit origin or approved device location to a previously returned destination_ref. Resolve first/second/etc. from the ordered structured references. Never invent a place ID or ref. No live traffic or navigation.",
         RouteArguments, RouteResult, ("named_place_or_foreground_location",), TOOL_SECONDS, "google_maps_mcp"),
 }
+from personal_tools import definitions as personal_definitions
+DEFINITIONS.update(personal_definitions(ToolDefinition))
 
 
 class ToolMemory:
@@ -79,8 +81,9 @@ class ToolMemory:
 
 class ToolContext:
     def __init__(self, principal: str, memory: ToolMemory,
-                 emit: Callable[..., Awaitable[None]], request_location: Callable[[], Awaitable[LocationReply]]):
+                 emit: Callable[..., Awaitable[None]], request_location: Callable[[], Awaitable[LocationReply]], personal=None):
         self.principal = principal
+        self.personal = personal
         self.memory = memory
         memory.references()  # Expire old references before making a turn copy.
         self.places = list(memory.places)
@@ -105,19 +108,20 @@ class ToolContext:
         return weather, places, route, location
 
     def unavailable_notice(self, text: str) -> str:
+        context = self.personal.context if self.personal else ""
         if os.getenv("JARVIS_TOOLS_ENABLED") != "true" or maps.configured():
-            return ""
+            return context
         _, places, route, _ = self.relevance(text)
         if places or route:
-            return "\nGoogle Maps place search and route estimates are not configured in this session. Explain that limitation for Maps requests; never invent businesses/routes or request GPS solely for an unavailable Maps capability. Weather and explicit current-location tools remain independent.\n"
-        return ""
+            return context + "\nGoogle Maps place search and route estimates are not configured in this session. Explain that limitation for Maps requests; never invent businesses/routes or request GPS solely for an unavailable Maps capability. Weather and explicit current-location tools remain independent.\n"
+        return context
 
     def available(self, text: str) -> list[str]:
+        names = self.personal.available() if self.personal else []
         if os.getenv("JARVIS_TOOLS_ENABLED") != "true":
-            return []
+            return names
         weather, places, route, location = self.relevance(text)
         maps_enabled = maps.configured()
-        names = []
         if weather:
             names.append("get_weather")
         if maps_enabled and places:
@@ -151,6 +155,25 @@ class ToolContext:
             self.metrics.append({"name": "unknown_tool", "duration_ms": 0, "outcome": "tool_not_allowed"})
             return {"ok": False, "error": "tool_not_allowed"}
         tool = DEFINITIONS[name]
+        if tool.adapter == "personal_store":
+            if not self.personal:
+                return {"ok": False, "error": "personal_action_not_allowed"}
+            self.calls += 1
+            started = time.monotonic()
+            result = {"ok": False, "error": "personal_action_unavailable"}
+            try:
+                async with asyncio.timeout(tool.timeout):
+                    result = await self.personal.execute(name, raw, self.emit, lambda: self.closed)
+                return result
+            except TimeoutError:
+                result = {"ok": False, "error": "personal_action_timeout", "guidance": "The write outcome may be unknown. Read current records before retrying; cancelling delivery never undoes a committed write."}
+                return result
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return result
+            finally:
+                self.metrics.append({"name": name, "duration_ms": round((time.monotonic() - started) * 1000, 1), "outcome": "completed" if result.get("ok") else result["error"]})
         if tool.classification != "read":
             return {"ok": False, "error": "tool_not_allowed"}
         if len(raw.encode()) > 4096:

@@ -15,7 +15,7 @@ from contextlib import suppress
 from typing import Literal
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from auth import authenticate_socket, work_slot, charge
 from assistant_service import assistant_text
 from speech_chunker import SpeechPhraseChunker
@@ -25,6 +25,8 @@ from voice_personas import VoicePersonaId
 from llm import v2_model, LLMConfigurationError
 from tools_v0.registry import ToolContext, ToolMemory
 from tools_v0.device_context import ContextResponse, LocationBridge, PlaceReferences
+from personal_store import DataError, sensitive
+from personal_tools import PersonalTurn, explicit_remember
 
 router = APIRouter()
 logger = logging.getLogger("jarvis.foundation")
@@ -62,6 +64,14 @@ class Turn(BaseModel):
     mode: Literal["voice", "text"] = "voice"
     speak: bool = True
     response: str | None = Field(default=None, max_length=10000)
+    conversation_id: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
+    turn_key: str | None = Field(default=None, min_length=8, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @model_validator(mode="after")
+    def persistence_identity(self):
+        if bool(self.conversation_id) != bool(self.turn_key):
+            raise ValueError("Independent conversation and turn identifiers must be supplied together")
+        return self
 
 
 def identity(turn):
@@ -158,8 +168,14 @@ async def generate(turn: Turn, persona, output, send, acknowledgements: asyncio.
                 await phrases.put(phrase)
         else:
             await progress("model_request_started")
-            messages = [m.model_dump() for m in turn.history] + [{"role": "user", "content": turn.transcript}]
-            source = assistant_text(messages, turn.mode, tool_context=tool_context) if tool_context is not None else assistant_text(messages, turn.mode)
+            personal = getattr(tool_context, "personal", None)
+            history = personal.history if personal else [m.model_dump() for m in turn.history]
+            messages = history + [{"role": "user", "content": turn.transcript}]
+            async def stored_or_refusal():
+                from personal_turn import SECRET_REFUSAL
+                yield personal.prior_reply or SECRET_REFUSAL
+            source = stored_or_refusal() if personal and (personal.prior_reply or (sensitive(turn.transcript) and explicit_remember(turn.transcript))) else (assistant_text(messages, turn.mode, tool_context=tool_context) if tool_context is not None else assistant_text(messages, turn.mode))
+            completed = ""
             pending = asyncio.create_task(anext(source))
             first = True
             first_phrase_started = time.monotonic()
@@ -183,11 +199,14 @@ async def generate(turn: Turn, persona, output, send, acknowledgements: asyncio.
                         await progress("model_first_delta")
                         first = False
                     await event("text.delta", delta=delta)
+                    completed += delta
                     if turn.speak:
                         for phrase in chunker.feed(delta):
                             await progress("speakable_text")
                             await phrases.put(phrase)
                     pending = asyncio.create_task(anext(source))
+                if personal and not await personal.complete(completed):
+                    logger.info(json.dumps({"type": "persistence_write", "outcome": "unavailable", **identity(turn)}))
                 await event("text.done")
                 if turn.speak:
                     for phrase in chunker.finish():
@@ -238,6 +257,24 @@ async def generate(turn: Turn, persona, output, send, acknowledgements: asyncio.
                 }
             )
         )
+
+
+async def prepare_and_generate(turn, persona, output, send, acknowledgements, context, principal):
+    """DB work belongs to the cancellable turn, never the socket receive loop."""
+    try:
+        context.personal = await asyncio.wait_for(asyncio.to_thread(
+            PersonalTurn, principal, turn.conversation_id, turn.turn_key, turn.transcript, turn.mode), timeout=10)
+    except asyncio.CancelledError:
+        await context.close()
+        with suppress(Exception):
+            await send({"type": "cancelled", **identity(turn)})
+        raise
+    except (DataError, TimeoutError) as failure:
+        await context.close()
+        await send({"type": "error", **identity(turn), "code": failure.code if isinstance(failure, DataError) else "persistence_unavailable",
+                    "message": "This conversation could not be loaded. Try again."})
+        return
+    await generate(turn, persona, output, send, acknowledgements, context)
 
 
 @router.websocket("/voice/v3")
@@ -373,7 +410,8 @@ async def voice_v3(websocket: WebSocket):
                     acknowledgements = asyncio.Queue(maxsize=64)
                     context = None
                     context_identity = None
-                    if os.getenv("JARVIS_TOOLS_ENABLED") == "true" and turn.type == "user_turn":
+                    persistent = bool(turn.conversation_id and turn.type == "user_turn")
+                    if (os.getenv("JARVIS_TOOLS_ENABLED") == "true" or persistent) and turn.type == "user_turn":
                         location_bridge = LocationBridge(identity(turn), send)
                         async def tool_event(kind, _identity=identity(turn), **fields):
                             await send({"type": kind, **_identity, **fields})
@@ -382,13 +420,14 @@ async def voice_v3(websocket: WebSocket):
                     else:
                         location_bridge = None
                     task = asyncio.create_task(
-                        generate(
+                        (prepare_and_generate if persistent else generate)(
                             turn,
                             session.persona_id,
                             session.output,
                             send,
                             acknowledgements,
                             context,
+                            *([principal] if persistent else []),
                         )
                     )
                 except (ValidationError, ValueError, TypeError):

@@ -17,6 +17,10 @@ from auth import PrivateAccessMiddleware, origins, enroll
 from starlette.concurrency import run_in_threadpool
 from developer_auth import MAX_PASSCODE_BYTES, developer_access
 from private_login import MAX_PASSPHRASE_BYTES, private_login, refresh_access
+from personal_api import router as personal_router
+from personal_store import DataError
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 
 #Load environment variables from .env file
 load_dotenv()
@@ -25,6 +29,17 @@ load_dotenv()
 app = FastAPI()
 app.include_router(voice_v2_router)
 app.include_router(voice_v3_router)
+app.include_router(personal_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def safe_personal_validation(request: Request, error: RequestValidationError):
+    if request.url.path.startswith(("/conversations", "/brain/", "/tasks")) or request.url.path == "/chat":
+        fields = {"body", "path", "query", "id", "message", "history", "role", "content", "mode", "conversation_id", "turn_key",
+                  "title", "archived", "kind", "text", "pinned", "notes", "due_at", "due_text", "priority", "status", "limit", "offset", "newest_first"}
+        return JSONResponse({"detail": [{"loc": [part if type(part) is int or part in fields else "field" for part in item["loc"]],
+                    "type": item["type"], "msg": "Invalid request."} for item in error.errors()]}, status_code=422)
+    return await request_validation_exception_handler(request, error)
 app.add_middleware(ProviderTimingMiddleware)
 app.add_middleware(PrivateAccessMiddleware)
 
@@ -125,6 +140,8 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     # Older clients remain text-mode. Only validated modality selects policy.
     mode: ChatMode = "text"
+    conversation_id: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
+    turn_key: str | None = Field(default=None, min_length=8, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
     history: list[HistoryMessage] = Field(
         default_factory=list,
         max_length=MAX_HISTORY_INPUT_MESSAGES,
@@ -139,6 +156,8 @@ class ChatRequest(BaseModel):
 
     @model_validator(mode="after")
     def enforce_history_size(self):
+        if bool(self.conversation_id) != bool(self.turn_key):
+            raise ValueError("Conversation id and independent turn key must be supplied together")
         if sum(len(message.content) for message in self.history) > MAX_HISTORY_TOTAL_CHARS:
             raise ValueError("Conversation history is too large.")
         return self
@@ -151,8 +170,11 @@ class TTSRequest(BaseModel):
 
 
 @app.post("/chat")
-def chat(request: ChatRequest):
+async def chat(request: ChatRequest, http: Request):
     try:
+        if request.conversation_id:
+            from personal_turn import typed_reply
+            return {"response": await typed_reply(http.state.principal, request)}
         messages: list[ChatMessage] = [
             {"role": message.role, "content": message.content}
             for message in request.history
@@ -161,12 +183,14 @@ def chat(request: ChatRequest):
         messages.append({"role": "user", "content": request.message})
 
         with provider_span("llm"):
-            reply = generate_reply(messages, request.mode)
+            reply = await run_in_threadpool(generate_reply, messages, request.mode)
         if len(reply) > 10000:
             raise LLMProviderError("Response bound exceeded.")
 
         # Keep the existing frontend response contract unchanged.
         return {"response": reply}
+    except DataError as error:
+        raise HTTPException(error.status, detail=error.code) from None
     except LLMConfigurationError:
         raise HTTPException(
             status_code=503,

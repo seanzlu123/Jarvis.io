@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from developer_auth import (
     DeveloperAccess, LOCAL_ORIGINS, PrivateConfigurationError, initialize,
     DEPLOYED_ENVIRONMENT_VARIABLES, fixed_code_configuration, load_config,
-    local_developer_login_enabled, loopback, private_directory,
+    local_developer_login_enabled, loopback, private_directory, safe_path,
+    check_private, windows_acl,
 )
 
 
@@ -57,6 +58,15 @@ def serve(port: int):
         raise PrivateConfigurationError("Backend signing key conflicts with private setup; existing keys were not changed.")
     os.environ["JARVIS_AUTH_SIGNING_KEY"] = configuration["signing_key"]
     os.environ["JARVIS_BROWSER_ORIGINS"] = ",".join(LOCAL_ORIGINS)
+    if not os.getenv("JARVIS_DATABASE_URL"):
+        directory = safe_path(private_directory())
+        if not directory.exists():
+            directory.mkdir(mode=0o700, parents=True)
+            if sys.platform == "win32":
+                windows_acl(directory, create=True)
+        check_private(directory, directory=True)
+        safe_path(directory / "jarvis-dev.db")
+        os.environ["JARVIS_DATABASE_URL"] = "sqlite:///" + (directory / "jarvis-dev.db").as_posix()
     # CORS was constructed during import; narrow it before middleware starts.
     for middleware in main.app.user_middleware:
         if middleware.cls.__name__ == "CORSMiddleware":

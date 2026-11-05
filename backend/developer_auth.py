@@ -210,7 +210,7 @@ def fixed_code_configuration(existing_signing_key: str) -> dict:
     return {
         "version": 1, "kdf": "scrypt-131072-8-1", "salt": salt.hex(),
         "digest": derive(LOCAL_DEVELOPMENT_PASSCODE, salt).hex(),
-        "principal": "local-developer-" + secrets.token_hex(16),
+        "principal": "local-developer-" + hmac.new(existing_signing_key.encode(), b"jarvis-local-developer-principal-v1", "sha256").hexdigest()[:32],
         "signing_key": existing_signing_key,
     }
 

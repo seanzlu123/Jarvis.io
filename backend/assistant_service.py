@@ -1,7 +1,7 @@
 """Text/context orchestration; audio delivery and action execution are separate.
 
-Only read-only tools are implemented. Cancelling delivery must never imply that a future
-already-executed action was reversed.
+Read-only external tools and bounded personal-data actions share orchestration.
+Cancelling delivery must never imply that an already-committed action was reversed.
 """
 
 import asyncio

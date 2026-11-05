@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import type { MemoryDraft, MemoryKind, PersonalMemory, Resource } from "./types";
+import type { MemoryDraft, MemoryKind, PersonalMemory, PersonalTask, Resource } from "./types";
 import { memorySections } from "./repositories";
 import { IconAction, JarvisHeader, ProductIcon, ProductSheet, QuietButton, ResourceNotice, ui } from "./ProductUI";
 import { product } from "./theme";
@@ -46,8 +46,8 @@ function MemoryEditor({ memory, onClose, onAdd, onEdit, onDelete, onPin }: Brain
   }
   return <ProductSheet title={memory ? "Memory details" : "Add memory"} onClose={onClose}>
     {memory ? <Text style={styles.metadata}>{memory.origin === "explicit" ? "Explicit · shared by you" : "Inferred · learned from conversation"}{memory.pinned ? " · pinned" : ""}</Text> : null}
-    <TextInput accessibilityLabel="Memory text" value={text} onChangeText={setText} editable={!busy} multiline maxLength={2000}
-      placeholder="What would you like Jarvis to remember?" placeholderTextColor={product.muted} style={styles.editor} />
+    <TextInput accessibilityLabel="Memory text" value={text} onChangeText={setText} editable={!busy} multiline
+      placeholder="What would you like Jarvis to remember?" placeholderTextColor={product.muted} style={styles.editor} maxLength={1000} />
     <Text style={ui.section}>CATEGORY</Text>
     <View style={styles.categories}>{memorySections.map(([value, label]) => <Pressable key={value} accessibilityRole="button"
       accessibilityState={{ selected: value === kind }} disabled={busy} onPress={() => setKind(value)} style={[styles.category, value === kind && styles.categorySelected]}>
@@ -63,7 +63,9 @@ function MemoryEditor({ memory, onClose, onAdd, onEdit, onDelete, onPin }: Brain
     {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
   </ProductSheet>;
 }
-export function BrainScreen({ memories, onClose, ...actions }: BrainActions & { memories: Resource<PersonalMemory[]>; onClose: () => void }) {
+export function BrainScreen({ memories, tasks, onCompleteTask, onClose, ...actions }: BrainActions & {
+  memories: Resource<PersonalMemory[]>; tasks?: Resource<PersonalTask[]>; onCompleteTask?: (id: string) => Promise<void>; onClose: () => void;
+}) {
   const [editor, setEditor] = useState<PersonalMemory | "new" | null>(null);
   const [summary, setSummary] = useState(false);
   const [error, setError] = useState("");
@@ -87,6 +89,14 @@ export function BrainScreen({ memories, onClose, ...actions }: BrainActions & { 
         : memorySections.map(([kind, label]) => <BrainSection key={kind} kind={kind} label={label} memories={items} onSelect={setEditor}
           onDelete={memory => void act(() => actions.onDelete(memory.id))} onPin={memory => void act(() => actions.onPin(memory.id, !memory.pinned))} />)}
       {items.length ? <View style={styles.explanation}><ProductIcon name="brainNote" /><Text style={styles.explanationText}>You can inspect, edit, pin, or delete anything Jarvis remembers.</Text></View> : null}
+      {tasks ? <View style={styles.section}><Text accessibilityRole="header" style={ui.section}>OPEN COMMITMENTS</Text>
+        {tasks.status === "ready" ? tasks.data.length ? tasks.data.map(task => <View key={task.id} style={styles.task}>
+          <View style={ui.fill}><Text style={styles.memoryText}>{task.title}</Text>
+            {task.dueText || task.dueAt ? <Text style={styles.metadata}>{task.dueText || task.dueAt}</Text> : null}</View>
+          <QuietButton label="Done" accessibilityLabel={`Complete task: ${task.title}`} disabled={!onCompleteTask} onPress={() => void act(() => onCompleteTask!(task.id))} />
+        </View>) : <Text style={styles.metadata}>No open commitments.</Text>
+          : <Text style={styles.metadata}>{tasks.status === "loading" ? "Loading commitments…" : "Commitments are unavailable right now."}</Text>}
+      </View> : null}
       {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
     </ScrollView>
     {summary ? <ProductSheet title="Brain summary" onClose={() => setSummary(false)}>
@@ -99,6 +109,7 @@ const styles = StyleSheet.create({
   content: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 24, gap: 17 },
   heading: { color: product.text, fontSize: 25, fontWeight: "600", lineHeight: 32 },
   metadata: { color: product.muted, fontSize: 13, lineHeight: 19 },
+  task: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 10 },
   ask: { backgroundColor: product.surface, minHeight: 48, paddingHorizontal: 15, paddingVertical: 12, borderRadius: 16, flexDirection: "row", gap: 10, alignItems: "center" },
   askText: { color: product.text, fontSize: 15, fontWeight: "500", flexShrink: 1, lineHeight: 21 },
   section: { paddingBottom: 12 }, sectionLabel: { marginBottom: 5 }, memory: { minHeight: 44, gap: 10, flexDirection: "row", alignItems: "center" },

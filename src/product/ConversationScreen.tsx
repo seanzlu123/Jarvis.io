@@ -76,9 +76,9 @@ export function ConversationScreen({ turns, tools, notices = [], conversationId,
             {["partial", "cancelled", "failed"].includes(turn.delivery) ? <Text style={styles.placeholder}>
               {turn.delivery === "partial" ? "Reply interrupted" : turn.delivery === "failed" ? "Delivery interrupted" : "Reply stopped"}
             </Text> : null}
-            {notices.filter(notice => notice.conversationId === conversationId && notice.turnId === turn.id).map((notice, i) =>
-              <MemoryLearnedNotice key={i} text={notice.text} onPress={onBrain} />)}
           </View> : null}
+          {notices.filter(notice => notice.conversationId === conversationId && notice.turnId === turn.id).map((notice, i) =>
+            <MemoryLearnedNotice key={i} text={notice.text} onPress={onBrain} />)}
           <ToolResults results={tools[turn.id] ?? []} />
         </View>)}
         {children}

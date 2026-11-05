@@ -14,6 +14,7 @@ import type {
 } from "./foundationScribeClient";
 import type { LocationReply } from "../tools/location";
 import { toolLabels, type ToolDisplay, type ToolName } from "../tools/types";
+import type { PersonalResult } from "../product/types";
 
 export type FoundationPhase =
   | "idle"
@@ -34,6 +35,7 @@ export type FoundationSnapshot = {
   diagnostics: Record<string, unknown>;
   toolStatus: string;
   toolResults: Record<number, ToolDisplay[]>;
+  personalResults?: (PersonalResult & { turnId: number })[];
   locationRequest: { request_id: string; acquiring: boolean } | null;
 };
 export type Recognizer = {
@@ -56,6 +58,7 @@ export type Backend = {
     mode: "voice" | "text",
     speak: boolean,
     response?: string,
+    persistence?: { conversation_id: string; turn_key: string },
   ) => void;
   cancel: (generation: number) => void;
   ack: (generation: number, sequence: number) => void;
@@ -142,6 +145,9 @@ export class FoundationController {
   private locationAbort: AbortController | null = null;
   private activeTools = new Set<ToolName>();
   private toolResults: Record<number, ToolDisplay[]> = {};
+  private conversationId: string | undefined;
+  private turnKeys = new Map<number, string>();
+  private personalResults: (PersonalResult & { turnId: number })[] = [];
   private toolMetrics: { name: ToolName; phase: string; duration_ms: number }[] = [];
   constructor(private readonly deps: ControllerDependencies) {
     this.now = deps.now ?? (() => performance.now());
@@ -199,6 +205,7 @@ export class FoundationController {
       identity: this.identity(),
       toolStatus: this.activeTools.size ? toolLabels[[...this.activeTools][0]] : "",
       toolResults: { ...this.toolResults },
+      personalResults: [...this.personalResults],
       locationRequest: this.locationRequest ? { request_id: this.locationRequest.request_id, acquiring: this.locationRequest.acquiring } : null,
       diagnostics: {
         capture: this.clock.summary,
@@ -560,6 +567,15 @@ export class FoundationController {
     this.emit();
     this.armWatchdog();
     try {
+      let persistence: { conversation_id: string; turn_key: string } | undefined;
+      if (this.conversationId) {
+        let key = this.turnKeys.get(this.utterance);
+        if (!key) {
+          key = globalThis.crypto?.randomUUID?.() ?? `turn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+          this.turnKeys.set(this.utterance, key);
+        }
+        persistence = { conversation_id: this.conversationId, turn_key: key };
+      }
       this.backend?.request(
         this.current,
         text,
@@ -567,6 +583,7 @@ export class FoundationController {
         mode,
         speak,
         response,
+        ...(persistence ? [persistence] as const : []),
       );
     } catch {
       this.fail("backend_not_ready");
@@ -598,6 +615,13 @@ export class FoundationController {
         catch { this.fail("context_transport_failed"); return; }
       }
       this.emit();
+    } else if (e.type === "personal.result") {
+      if (e.conversation_id !== this.conversationId || e.turn_key !== this.turnKeys.get(this.utterance)) return;
+      if (!this.personalResults.some(item => item.record_id === e.record_id && item.action === e.action && item.turn_key === e.turn_key)) {
+        const { conversation_id, turn_key, record_id, text, action } = e;
+        this.personalResults = [...this.personalResults.slice(-31), { conversation_id, turn_key, record_id, text, action, turnId: this.utterance }];
+        this.emit();
+      }
     } else if (e.type === "progress") {
       const stage = e.tool_round === undefined ? e.stage : `${e.stage}_${e.tool_round}`;
       if (e.server_trace_id) this.trace?.linkServer(e.server_trace_id);
@@ -815,9 +839,14 @@ export class FoundationController {
     this.phase = "error";
     this.emit();
   }
-  newConversation() {
+  newConversation(turns: DialogueTurn[] = [], conversationId?: string) {
     void this.stop();
     this.conversation.clear();
+    if (conversationId || turns.length) this.conversation.restore(turns);
+    this.utterance = Math.max(this.utterance, ...turns.map(turn => turn.id));
+    this.conversationId = conversationId;
+    this.turnKeys.clear();
+    this.personalResults = [];
     this.toolResults = {};
     this.toolMetrics = [];
     this.emit();

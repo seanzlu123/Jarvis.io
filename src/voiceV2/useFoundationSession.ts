@@ -270,8 +270,8 @@ export function useFoundationSession(persona: VoicePersonaId) {
     sendText: (text: string) => controller.sendText(text, persona),
     retryText: () => controller.retryText(persona),
     retryDelivery: () => controller.retryDelivery(),
-    newConversation: () => {
-      controller.newConversation();
+    newConversation: (turns: import("../assistantConversation").DialogueTurn[] = [], conversationId?: string) => {
+      controller.newConversation(turns, conversationId);
       // Publish cleared history with product identity rather than waiting for
       // the subscription's streaming throttle.
       setSnapshot(controller.snapshot());

@@ -64,5 +64,5 @@ export function groupConversations(items: ConversationSummary[], query: string, 
 export const memorySections = [
   ["profile", "PROFILE"], ["goal", "GOALS"], ["project", "PROJECTS"],
   ["preference", "PREFERENCES"], ["commitment", "COMMITMENTS"],
-  ["person", "PEOPLE"], ["episodic", "MEMORIES"],
+  ["person", "PEOPLE"], ["other", "OTHER"],
 ] as const;

@@ -2,8 +2,8 @@
 export const FOUNDATION_BUILD_INFO = {
   "app_version": "1.0.0",
   "revision": "foundation-1",
-  "source_fingerprint": "73206deabe2c9fd9",
-  "baseline_commit": "cf30b88ad1e3a95796a91ccf9ed278a65afb8109",
+  "source_fingerprint": "3b514793540f276a",
+  "baseline_commit": "a8f7986a1114a4b7be21ab72fa5f5c87a762eb20",
   "dependencies": {
     "expo": "57.0.22",
     "expo-audio": "57.0.5",

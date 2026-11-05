@@ -45,5 +45,5 @@ describe("transitional repositories", () => {
     await expect(brain.remove("x")).rejects.toThrow("brain_unavailable");
     await expect(brain.pin("x", true)).rejects.toThrow("brain_unavailable");
   });
-  it("supports all seven future memory categories", () => { expect(memorySections.map(section => section[0])).toEqual(["profile", "goal", "project", "preference", "commitment", "person", "episodic"]); });
+  it("supports the seven explicit storage categories", () => { expect(memorySections.map(section => section[0])).toEqual(["profile", "goal", "project", "preference", "commitment", "person", "other"]); });
 });

@@ -16,11 +16,14 @@ export interface ConversationRepository {
   list(signal?: AbortSignal): Promise<Resource<ConversationSummary[]>>;
   create(signal?: AbortSignal): Promise<ConversationSummary>;
   get(id: string, signal?: AbortSignal): Promise<ConversationSummary>;
+  messages?(id: string, signal?: AbortSignal): Promise<import("../assistantConversation").DialogueTurn[]>;
+  rename?(id: string, title: string): Promise<ConversationSummary>;
+  archive?(id: string): Promise<void>;
 }
 
 export type MemoryKind =
   | "profile" | "preference" | "goal" | "commitment"
-  | "project" | "person" | "episodic";
+  | "project" | "person" | "other";
 
 export type PersonalMemory = {
   id: string;
@@ -40,9 +43,18 @@ export interface BrainRepository {
   pin(id: string, pinned: boolean): Promise<PersonalMemory>;
 }
 
-// Supplied by a future accepted memory event, never inferred by the renderer.
+// Supplied only by a committed memory result, never inferred by the renderer.
 export type MemoryLearnedEvent = {
   conversationId: string;
   turnId: number;
   text: string;
+};
+
+export type PersonalTask = {
+  id: string; title: string; notes?: string; status: "open" | "completed" | "cancelled";
+  dueText?: string; dueAt?: string; priority: "low" | "normal" | "high";
+};
+export type PersonalResult = {
+  conversation_id: string; turn_key: string; record_id: string; text: string;
+  action: "remember_memory" | "update_memory" | "remove_memory" | "create_task" | "update_task" | "complete_task";
 };
